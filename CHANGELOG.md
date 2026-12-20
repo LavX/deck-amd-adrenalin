@@ -1,0 +1,35 @@
+# Changelog
+
+All notable changes to `deck-amd-adrenalin` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0] - 2026-12-20
+
+### Added
+- **Zero-Dependency Windows PowerShell 5.1 CLI Toolkit (`Invoke-DeckAmd.ps1`):**
+  - Unified subcommands: `doctor`, `build`, `install`, `ui`, `verify`, `rollback`, `clean`.
+  - Automatic discovery and optional bootstrap of `7z.exe` (via `winget`) and Microsoft's official `Inf2Cat.exe` (via NuGet `Microsoft.Windows.WDK.x64` without installing the multi-GB WDK MSI).
+  - Per-machine local test-signing certificate generation (`New-SelfSignedCertificate`) and native SHA-256 Authenticode/catalog signing (`Set-AuthenticodeSignature` + `signtool.exe` fallback) with zero shared keys.
+- **Pure PS5.1 + Inline C# KMD Patcher (`src/Patch-VanGoghKmd.ps1`):**
+  - Pinned recipe mode (`recipes/26.12.1.json`) and portable `25.10.45.xx` Auto-pattern mode with fail-fast `UNSUPPORTED BRANCH` guard against RDNA 3/4 `26.20` KMDs.
+  - Clean PE Authenticode certificate-table stripping and native PE `CheckSum` recomputation.
+- **Self-Contained Steam Deck OLED INF Generator (`src/New-DeckOledInf.ps1`):**
+  - Zero OEM/ASUS INF dependency; dynamically extracts driver metadata and sidecar `CopyINF` references from official AMD `Display2` payloads and writes a minimal Van Gogh OLED policy (`amddeckoled.inf`).
+  - Sets `KMD_ForceScatterGather=0` (fixes black primary plane with live cursor on `DEV_1435`), `KMD_EnableTtl=1`, `KMD_TurboSyncControl=2` (unlocks Enhanced Sync), `EnableUlps=0`, `UMD\ShaderCache=32,00` (Always On), `UMD\DXC\AllowDelag=1`, `PP_GfxOffControl=1`, `DalDisableHDCP=1`, `DisableFBCSupport=1`, `EnableVCNDPG=1`.
+- **Adrenalin Software UI Installer (`src/Install-AdrenalinUI.ps1`):**
+  - Installs official `ccc2_install.exe` via `AMDSoftwareCompatibilityTool.exe -RSX -Install` and provides `-DisablePowerSaverCap` to clear the 60 FPS `PROFILE_POWERSAVER` / Radeon Chill cap on the 90 Hz OLED display.
+- **Pure PS5.1 Post-Boot Verification Suite (`src/Verify-PostBoot.ps1` & `src/probes/`):**
+  - Multi-arch (x64 & x86) D3D9, D3D11, D3D12, Vulkan, and OpenGL hardware probes.
+  - Live `atiadlxx.dll` (ADL2) capability probe (`Probe-Adl2.ps1`) and VCN3 AMF / D3D11 DXVA video capability probe (`Probe-VideoCaps.ps1`).
+- **Manual Safe-Mode Rollback (`src/Rollback-Driver.ps1`):**
+  - Auto-discovers stock Valve `u0403558.inf` (`32.0.11002.*`) in the DriverStore (or targets any staged `-TargetInf`). Zero automatic rollback timers.
+- **Documentation & CI:**
+  - `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/ARCHITECTURE.md`, `docs/FEATURES.md`, `docs/TROUBLESHOOTING.md`, GitHub Actions CI (`ci.yml`), issue templates, `tests/Test-RepoHygiene.ps1`, and `tests/Test-PatcherUnit.ps1`.
+
+### Verified Hardware Attestation (`26.12.1` / `32.0.21045.35002`)
+- **Device:** Valve Steam Deck OLED (`Galileo`, BIOS `F7G0112`, `PCI\VEN_1002&DEV_1435&SUBSYS_01231002&REV_AE`, 4 GB UMA VRAM) on Windows 11 Pro 25H2 x64 (`10.0.26200.7623`).
+- **Driver Stack:** Official AMD Software: Adrenalin Edition **26.12.1 WHQL** (`Display2`, branch `25.10.45.35`, Store `32.0.21045.35002`) — `Status: OK`, `ProblemCode: 0`, `800x1280 @ 90 Hz`, zero TDR (`4101`) or Display Event Log errors.
+- **Graphics APIs:** 10/10 hardware pass (zero WARP/software fallback) — x64 & x86 D3D9, D3D11 (`FL 11_1`), D3D12 (`FL 12_2`, WDDM 3.2), Vulkan (`1.4.315`), OpenGL (`4.6.0 Compat`).
+- **Unlocked Features (Live ADL2):** `MLSR_FSR4 = 1` (**FSR 4.1 INT8**), `TurboSync_EnhancedSync = 1`, `AFMF = 1` (**AFMF 2.1**), `RSR = 1`, `DVR_ReLive = 1`, Anti-Lag / RIS / Chill / Boost active.
+- **Video Engine (VCN3):** 24 D3D11 DXVA decode profiles (H.264, HEVC 8/10-bit, VP9 8/10-bit, AV1 8/10-bit, MPEG2, VC-1, MJPEG) and AMF `v1.4.37.0` H.264 (`AMFVideoEncoderVCE_AVC`) & HEVC (`AMFVideoEncoderHW_HEVC`) hardware encode initialized cleanly.

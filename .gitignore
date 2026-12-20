@@ -1,0 +1,63 @@
+# Local build workspace & auto-bootstrapped tools
+.work/
+.tools/
+work/
+build/
+extracted/
+signed/
+unsigned/
+src-cache/
+staging/
+
+# Proprietary driver binaries & installer payloads (never commit)
+*.exe
+*.msi
+*.cab
+*.sys
+*.dll
+*.cat
+*.bin
+*.dat
+*.ocx
+*.ax
+
+# Certificates, private keys & signing secrets (never commit)
+*.pfx
+*.p12
+*.cer
+*.crt
+*.pvk
+*.spc
+*.snk
+*.key
+*.pem
+password.txt
+
+# Generated runtime receipts, verification outputs & diagnostics
+*-receipt.json
+postboot-*.json
+build-manifest.json
+patch-receipt.json
+install-receipt.json
+*.etl
+*.dmp
+*.mdmp
+*.log
+*.trace
+
+# Downloaded archives & NuGet packages
+*.nupkg
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*~

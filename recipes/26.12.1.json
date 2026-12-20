@@ -1,0 +1,269 @@
+{
+  "schema": "deck-amd-adrenalin-recipe/v1",
+  "release": {
+    "adrenalin_version": "26.12.1",
+    "branch": "25.10.45.35",
+    "driver_version": "32.0.21045.35002",
+    "driver_date": "12/10/2026",
+    "release_version": "25.10.45.35-261204a-206915C-AMD-Software-Adrenalin-Edition",
+    "target_hardware_id": "PCI\\VEN_1002&DEV_1435&SUBSYS_01231002&REV_AE",
+    "release_notes_url": "https://www.amd.com/en/resources/support-articles/release-notes/RN-RAD-WIN-26-12-1.html"
+  },
+  "installer": {
+    "filename": "whql-amd-software-adrenalin-edition-26.12.1-win11-c.exe",
+    "url": "https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-26.12.1-win11-c.exe",
+    "referer": "https://www.amd.com/",
+    "size": 1786344096,
+    "sha256": "876578EE3941104C10415A7691873FF8A597600ADAE3D020D765AE7B68001B29",
+    "authenticode_signer": "Advanced Micro Devices",
+    "display_package_relpath": "Packages\\Drivers\\Display2\\WT6A_INF"
+  },
+  "kmd": {
+    "relative_path": "Packages\\Drivers\\Display2\\WT6A_INF\\B026884\\amdkmdag.sys",
+    "source_size": 102770840,
+    "source_sha256": "3C8CE8CC5CA8E99F81137D686C27287DDB307C57874E0D038CC3826D7F5590B1",
+    "source_pe_checksum": "0x0620F951",
+    "expected_unsigned_size": 102740992,
+    "expected_unsigned_sha256": "2F930BA39BAB417DCA3B3C40276D717DBDCBD2AD60A6983D769207A0F81F3E55",
+    "expected_unsigned_pe_checksum": "0x062032F0",
+    "body_0x163f_before": 18,
+    "body_0x163f_after": 7,
+    "body_0x1435_before": 25,
+    "body_0x1435_after": 36
+  },
+  "patches": [
+    {
+      "id": 1,
+      "name": "AMDGCF internal verifier bypass",
+      "section": ".text",
+      "offset": "0x00056490",
+      "va": "0x140056A90",
+      "before": "48 89 5C 24 18",
+      "after": "31 C0 C3 90 90",
+      "guard_offset": "0x00056480",
+      "guard_bytes": "5E 5D 5B C3 CC CC CC CC CC CC CC CC CC CC CC CC 48 89 5C 24 18 48 89 74 24 20 55 57 41 54 41 56 41 57 48 8B",
+      "before_disasm": "mov qword ptr [rsp + 0x18], rbx",
+      "after_disasm": "xor eax, eax ; ret",
+      "purpose": "Return STATUS_SUCCESS from AMD's internal AMDGCF integrity verifier when KMD is modified/test-signed."
+    },
+    {
+      "id": 2,
+      "name": "Van Gogh VCE SWIP-12 skip",
+      "section": ".text",
+      "offset": "0x0046620B",
+      "va": "0x14046680B",
+      "before": "74 0D",
+      "after": "EB 0D",
+      "guard_offset": "0x004661FF",
+      "guard_bytes": "00 48 8B 47 30 F7 40 58 00 01 00 00 74 0D BA 0C 00 00 00 48 8B CB E8 42 95 00 00 48",
+      "before_disasm": "je 0x14046681a",
+      "after_disasm": "jmp 0x14046681a",
+      "purpose": "Defensively skip removed legacy VCE SWIP-12 (ipi_vce.c) registration; VCN3 SWIP-13 (ipi_vcn.c) remains intact."
+    },
+    {
+      "id": 3,
+      "name": "Gate C6-A ScatterGather Van Gogh exception",
+      "section": ".text",
+      "offset": "0x0001A424",
+      "va": "0x14001AA24",
+      "before": "3F 16 00 00",
+      "after": "35 14 00 00",
+      "guard_offset": "0x0001A41A",
+      "guard_bytes": "00 00 EB 58 81 BF 28 05 00 00 3F 16 00 00 74 44 48 8B 47 20 48 8D 4F 20",
+      "before_disasm": "cmp dword ptr [rdi + 0x528], 0x163f",
+      "after_disasm": "cmp dword ptr [rdi + 0x528], 0x1435",
+      "purpose": "Match DEV_1435 in EvaluateScatterGatherSupport so scatter-gather stays OFF natively (fixes cold-boot black primary plane)."
+    },
+    {
+      "id": 4,
+      "name": "Boot-display classifier",
+      "section": ".text",
+      "offset": "0x000DD3EF",
+      "va": "0x1400DD9EF",
+      "before": "3F 16 00 00",
+      "after": "35 14 00 00",
+      "guard_offset": "0x000DD3E5",
+      "guard_bytes": "FF 83 F8 01 76 7A EB 23 81 FF 3F 16 00 00 74 70 8D 87 B3 E9 FF FF 83 F8",
+      "before_disasm": "cmp edi, 0x163f",
+      "after_disasm": "cmp edi, 0x1435",
+      "purpose": "Recognize DEV_1435 in DxgkDdiExchangePreStartInfo / boot-display classifier."
+    },
+    {
+      "id": 5,
+      "name": "Gate C6-B TurboSync / Enhanced Sync allowlist",
+      "section": ".text",
+      "offset": "0x00194A58",
+      "va": "0x140195058",
+      "before": "3F 16 00 00",
+      "after": "35 14 00 00",
+      "guard_offset": "0x00194A4E",
+      "guard_bytes": "00 0F 85 17 01 00 00 81 7F 08 3F 16 00 00 0F 85 0A 01 00 00 49 8B 4C 24",
+      "before_disasm": "cmp dword ptr [rdi + 8], 0x163f",
+      "after_disasm": "cmp dword ptr [rdi + 8], 0x1435",
+      "purpose": "Match DEV_1435 in KMD_TurboSyncControl gate to unlock Enhanced Sync (ADL2_TurboSyncSupport_Get=1)."
+    },
+    {
+      "id": 6,
+      "name": "Van Gogh 4KB alignment/query fix (26.12.1+)",
+      "section": ".text",
+      "offset": "0x002E918B",
+      "va": "0x1402E978B",
+      "before": "3F 16 00 00",
+      "after": "35 14 00 00",
+      "guard_offset": "0x002E9181",
+      "guard_bytes": "EC 06 00 00 81 BE FC 06 00 00 3F 16 00 00 0F 85 DF 06 00 00 83 FA 02 0F",
+      "before_disasm": "cmp dword ptr [rsi + 0x6fc], 0x163f",
+      "after_disasm": "cmp dword ptr [rsi + 0x6fc], 0x1435",
+      "purpose": "Apply AMD's 26.12.1 Van Gogh [rsi+0x6fc] 4KB alignment/query fix to DEV_1435."
+    },
+    {
+      "id": 7,
+      "name": "Van Gogh engine/segment flag fix (26.12.1+)",
+      "section": ".text",
+      "offset": "0x002EBDD8",
+      "va": "0x1402EC3D8",
+      "before": "3F 16 00 00",
+      "after": "35 14 00 00",
+      "guard_offset": "0x002EBDCE",
+      "guard_bytes": "46 38 EB 2E 81 BF 24 07 00 00 3F 16 00 00 75 06 8B 06 A8 05 74 15 84 DB",
+      "before_disasm": "cmp dword ptr [rdi + 0x724], 0x163f",
+      "after_disasm": "cmp dword ptr [rdi + 0x724], 0x1435",
+      "purpose": "Apply AMD's 26.12.1 Van Gogh [rdi+0x724] engine/segment flag fix to DEV_1435."
+    },
+    {
+      "id": 8,
+      "name": "APU platform capability predicate",
+      "section": ".text",
+      "offset": "0x00503570",
+      "va": "0x140503B70",
+      "before": "3F 16 00 00",
+      "after": "35 14 00 00",
+      "guard_offset": "0x00503566",
+      "guard_bytes": "07 3D E3 00 00 00 72 BF 81 FA 3F 16 00 00 74 B7 8D 82 B3 E9 FF FF 83 F8",
+      "before_disasm": "cmp edx, 0x163f",
+      "after_disasm": "cmp edx, 0x1435",
+      "purpose": "Recognize DEV_1435 in APU platform capability predicate directly."
+    },
+    {
+      "id": 9,
+      "name": "TTL backend row REV_AE",
+      "section": ".rdata",
+      "offset": "0x009F7CB0",
+      "va": "0x1409F84B0",
+      "before": "3F 16 00 00",
+      "after": "35 14 00 00",
+      "guard_offset": "0x009F7CA0",
+      "guard_bytes": "90 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 3F 16 00 00 00 00 00 00 FE CA AD DE 00 00 00 00 AE 00 00 00 00 00 00 00",
+      "before_disasm": null,
+      "after_disasm": null,
+      "purpose": "Bind native Van Gogh REV_AE TTL backend callbacks (0xDEADCAFE sentinel row) to DEV_1435."
+    },
+    {
+      "id": 10,
+      "name": "TTL backend row REV_AF",
+      "section": ".rdata",
+      "offset": "0x009F7D00",
+      "va": "0x1409F8500",
+      "before": "3F 16 00 00",
+      "after": "35 14 00 00",
+      "guard_offset": "0x009F7CF0",
+      "guard_bytes": "90 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 3F 16 00 00 00 00 00 00 FE CA AD DE 00 00 00 00 AF 00 00 00 00 00 00 00",
+      "before_disasm": null,
+      "after_disasm": null,
+      "purpose": "Bind native Van Gogh REV_AF TTL backend row to DEV_1435."
+    },
+    {
+      "id": 11,
+      "name": "Supported PCI-device membership table",
+      "section": ".data",
+      "offset": "0x00C6E4F0",
+      "va": "0x140C6F4F0",
+      "before": "3F 16 00 00",
+      "after": "35 14 00 00",
+      "guard_offset": "0x00C6E4E4",
+      "guard_bytes": "4D 16 00 00 81 16 00 00 E7 15 00 00 3F 16 00 00 4E 16 00 00 C0 13 00 00 06 15 00 00",
+      "before_disasm": null,
+      "after_disasm": null,
+      "purpose": "Accept DEV_1435 in outer AddDevice supported PCI-device membership array."
+    },
+    {
+      "id": 12,
+      "name": "Family-0x90 Van Gogh ASIC-caps row",
+      "section": ".data",
+      "offset": "0x00DB99F4",
+      "va": "0x140DBA9F4",
+      "before": "3F 16 00 00",
+      "after": "35 14 00 00",
+      "guard_offset": "0x00DB99E4",
+      "guard_bytes": "01 00 00 00 38 C2 DB 40 01 00 00 00 90 00 00 00 3F 16 00 00 00 00 00 00 01 00 00 00 FF FF FF FF 00 00 00 00 E0 AA 9C 45",
+      "before_disasm": null,
+      "after_disasm": null,
+      "purpose": "Assign native family-0x90 Van Gogh ASIC identity and relocated descriptors to DEV_1435."
+    },
+    {
+      "id": 13,
+      "name": "PAGEKMDD ActiveCrashRecoverySupport table",
+      "section": "PAGEKMDD",
+      "offset": "0x01941A68",
+      "va": "0x1419B9068",
+      "before": "3F 16 00 00",
+      "after": "35 14 00 00",
+      "guard_offset": "0x01941A5C",
+      "guard_bytes": "00 00 00 00 FE FF FF FF 90 00 00 00 3F 16 00 00 FE FF FF FF 92 00 00 00 97 00 00 00",
+      "before_disasm": null,
+      "after_disasm": null,
+      "purpose": "Include DEV_1435 in KMD_ActiveCrashRecoverySupport device table."
+    }
+  ],
+  "skipped_0x163f_sites": [
+    {
+      "offset": "0x007B956F",
+      "va": "0x1407B9D6F",
+      "section": ".rdata",
+      "bytes": "3F 16 00 00",
+      "reason": "IEEE-754 float 1.0f (00 00 80 3F) followed by 0x16 false positive"
+    },
+    {
+      "offset": "0x059AAE28",
+      "va": "0x145A2C028",
+      "section": "PAGED3PR",
+      "bytes": "3F 16 00 00",
+      "reason": "PAGED3PR table #1 (DEV_1435 already natively present)"
+    },
+    {
+      "offset": "0x05BB9B00",
+      "va": "0x145C3AD00",
+      "section": "PAGED3PR",
+      "bytes": "3F 16 00 00",
+      "reason": "PAGED3PR table #2 (DEV_1435 already natively present)"
+    },
+    {
+      "offset": "0x05CCA184",
+      "va": "0x145D4BD84",
+      "section": "PAGEDCIR",
+      "bytes": "3F 16 00 00",
+      "reason": "DC register offset array #1 (163F/1620/161F/161C)"
+    },
+    {
+      "offset": "0x05CD2C14",
+      "va": "0x145D54814",
+      "section": "PAGEDCIR",
+      "bytes": "3F 16 00 00",
+      "reason": "DC register offset array #2 (163F/1620/161F/161C)"
+    },
+    {
+      "offset": "0x05CD2C84",
+      "va": "0x145D54884",
+      "section": "PAGEDCIR",
+      "bytes": "3F 16 00 00",
+      "reason": "DC register offset array #3 (163F/1620/161F/161C)"
+    },
+    {
+      "offset": "0x05CD2E44",
+      "va": "0x145D54A44",
+      "section": "PAGEDCIR",
+      "bytes": "3F 16 00 00",
+      "reason": "DC register offset array #4 (163F/1620/161F/161C)"
+    }
+  ]
+}
