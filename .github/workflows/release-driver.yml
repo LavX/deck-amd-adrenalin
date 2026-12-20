@@ -1,0 +1,361 @@
+name: Build & Release Prepatched Driver
+
+on:
+  workflow_dispatch:
+    inputs:
+      amd_version:
+        description: "Adrenalin version (e.g. 26.12.1) or 'auto' for latest"
+        required: false
+        default: 'auto'
+        type: string
+      patch_mode:
+        description: "KMD patch mode"
+        required: false
+        default: 'Auto'
+        type: choice
+        options:
+          - Auto
+          - Recipe
+          - Pattern
+      draft:
+        description: "Create as a draft GitHub Release for review"
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: "Mark GitHub Release as a prerelease"
+        required: false
+        default: false
+        type: boolean
+      force_rebuild:
+        description: "Rebuild and update release even if tag already exists"
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    # Weekly Monday 06:00 UTC check for new official AMD Adrenalin releases
+    - cron: '0 6 * * 1'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-driver-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build & Release Steam Deck OLED Driver
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run repository hygiene & offline patcher unit tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-RepoHygiene.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-PatcherUnit.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Discover latest official AMD Adrenalin release
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.amd_version || 'auto' }}
+          INPUT_FORCE: ${{ inputs.force_rebuild || false }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $verArg = if ([string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) { 'auto' } else { $env:INPUT_VERSION.Trim() }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\src\Check-AmdRelease.ps1 `
+            -Version $verArg `
+            -Repo $env:GITHUB_REPOSITORY `
+            -WriteGitHubOutput
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Skip if release already exists
+        if: steps.check.outputs.already_released == 'true' && inputs.force_rebuild != true
+        env:
+          TARGET_VERSION: ${{ steps.check.outputs.version }}
+          TARGET_TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          $ver = $env:TARGET_VERSION
+          $tag = $env:TARGET_TAG
+          $summary = @(
+            "### AMD Adrenalin $ver - Already Released ($tag)"
+            ""
+            "- Tag ``$tag`` already exists in ``$env:GITHUB_REPOSITORY``."
+            "- Skipped rebuild (trigger manually with ``force_rebuild: true`` to regenerate)."
+          ) -join "`n"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
+          Write-Host "Release $tag already exists; skipping build."
+
+      - name: Download & selectively extract official AMD Display2 payload
+        id: download
+        if: steps.check.outputs.already_released != 'true' || inputs.force_rebuild == true
+        env:
+          INSTALLER_URL: ${{ steps.check.outputs.installer_url }}
+          RECIPE_PATH: ${{ steps.check.outputs.recipe_path }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $installer = Join-Path $env:RUNNER_TEMP 'amd-adrenalin-installer.exe'
+          $extractDir = Join-Path $env:RUNNER_TEMP 'amd-extracted'
+          if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+
+          Write-Host "Downloading official AMD installer: $env:INSTALLER_URL"
+          & curl.exe -sS --http1.1 --fail --location --retry 3 --retry-delay 5 --speed-time 30 `
+            -H 'Referer: https://www.amd.com/' `
+            -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' `
+            -o $installer $env:INSTALLER_URL
+          if ($LASTEXITCODE -ne 0) { throw "curl.exe failed with exit code $LASTEXITCODE" }
+
+          # Verify official AMD Authenticode signature
+          $sig = Get-AuthenticodeSignature -FilePath $installer
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Advanced Micro Devices') {
+            throw "Installer Authenticode verification failed: Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject)"
+          }
+          Write-Host "Verified AMD Authenticode signature: $($sig.SignerCertificate.Subject)"
+
+          # Optional pinned SHA-256 check when a recipe exists
+          if (-not [string]::IsNullOrWhiteSpace($env:RECIPE_PATH) -and (Test-Path -LiteralPath $env:RECIPE_PATH)) {
+            $recipe = Get-Content -LiteralPath $env:RECIPE_PATH -Raw | ConvertFrom-Json
+            if ($recipe.PSObject.Properties['installer'] -and $recipe.installer.PSObject.Properties['sha256'] -and $recipe.installer.sha256) {
+              $actualHash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
+              if ($actualHash -ne $recipe.installer.sha256) {
+                throw "Installer SHA-256 mismatch! Expected $($recipe.installer.sha256), got $actualHash"
+              }
+              Write-Host "Verified pinned installer SHA-256: $actualHash"
+            }
+          }
+
+          # Locate 7z.exe (preinstalled on windows-latest)
+          $sevenZip = (Get-Command '7z.exe' -ErrorAction SilentlyContinue)
+          $sevenZipPath = if ($sevenZip) { $sevenZip.Source } elseif (Test-Path 'C:\Program Files\7-Zip\7z.exe') { 'C:\Program Files\7-Zip\7z.exe' } else { throw '7z.exe not found on runner.' }
+
+          Write-Host "Selectively extracting Packages\Drivers\Display2\* (excluding ccc2_install.exe)..."
+          & $sevenZipPath x -y -aoa "-o$extractDir" $installer `
+            'Packages\Drivers\Display2\*' `
+            'Config\InstallManifest.json' `
+            '-x!Packages\Drivers\Display2\*\ccc2_install.exe' | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z.exe extraction failed with exit code $LASTEXITCODE" }
+
+          # Free runner disk space immediately
+          Remove-Item -LiteralPath $installer -Force
+
+          $kmdFiles = @(Get-ChildItem -Path (Join-Path $extractDir 'Packages\Drivers\Display2\WT6A_INF') -Filter 'amdkmdag.sys' -Recurse -File)
+          if ($kmdFiles.Count -ne 1) {
+            throw "Expected exactly 1 Display2 amdkmdag.sys, found $($kmdFiles.Count)."
+          }
+          $kmdPath = $kmdFiles[0].FullName
+          Write-Host "Extracted Display2 KMD: $kmdPath"
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "extracted_dir=$extractDir"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "display2_kmd=$kmdPath"
+
+      - name: Verify Display2 KMD patcher gate
+        if: steps.check.outputs.already_released != 'true' || inputs.force_rebuild == true
+        env:
+          TARGET_VERSION: ${{ steps.check.outputs.version }}
+          DISPLAY2_KMD: ${{ steps.download.outputs.display2_kmd }}
+          RECIPE_PATH: ${{ steps.check.outputs.recipe_path }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:TARGET_VERSION -eq '26.12.1') {
+            Write-Host "Running pinned 26.12.1 real-binary Recipe + Pattern equivalence gate..."
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-PatcherUnit.ps1 `
+              -ExtractedKmdPath $env:DISPLAY2_KMD
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "Running portable Pattern-mode verification gate for Adrenalin $env:TARGET_VERSION..."
+            $verifyDir = Join-Path $env:RUNNER_TEMP 'kmd-verify'
+            if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force }
+            New-Item -ItemType Directory -Path $verifyDir -Force | Out-Null
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\src\Patch-VanGoghKmd.ps1 `
+              -SourcePath $env:DISPLAY2_KMD `
+              -OutputPath (Join-Path $verifyDir 'amdkmdag.sys') `
+              -ReceiptPath (Join-Path $verifyDir 'patch-receipt.json') `
+              -Mode Pattern
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item -LiteralPath $verifyDir -Recurse -Force
+          }
+
+      - name: Build prepatched release bundle
+        id: bundle
+        if: steps.check.outputs.already_released != 'true' || inputs.force_rebuild == true
+        env:
+          TARGET_VERSION: ${{ steps.check.outputs.version }}
+          PATCH_MODE: ${{ inputs.patch_mode || 'Auto' }}
+          EXTRACTED_DIR: ${{ steps.download.outputs.extracted_dir }}
+          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+          SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $workDir = Join-Path $env:RUNNER_TEMP 'bundle-work'
+          $outDir = Join-Path $env:RUNNER_TEMP 'release-out'
+          foreach ($d in @($workDir, $outDir)) {
+            if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }
+            New-Item -ItemType Directory -Path $d -Force | Out-Null
+          }
+
+          $pfxFile = $null
+          try {
+            $bundleArgs = @(
+              '-NoProfile', '-ExecutionPolicy', 'Bypass',
+              '-File', '.\src\Build-ReleaseBundle.ps1',
+              '-ExtractedDir', $env:EXTRACTED_DIR,
+              '-Version', $env:TARGET_VERSION,
+              '-PatchMode', $env:PATCH_MODE,
+              '-WorkDir', $workDir,
+              '-OutDir', $outDir
+            )
+
+            if (-not [string]::IsNullOrWhiteSpace($env:SIGNING_PFX_BASE64)) {
+              Write-Host "CI signing secret detected; decoding ephemeral PFX..."
+              $pfxFile = Join-Path $env:RUNNER_TEMP 'ci-signing.pfx'
+              [System.IO.File]::WriteAllBytes($pfxFile, [System.Convert]::FromBase64String($env:SIGNING_PFX_BASE64.Trim()))
+              $bundleArgs += @('-PfxPath', $pfxFile, '-PfxPassword', $env:SIGNING_PFX_PASSWORD, '-AutoBootstrap')
+            } else {
+              Write-Host "No CI signing secret configured; building unsigned prepatched release bundle (per-machine local signing on install)."
+              $bundleArgs += @('-SkipSigning')
+            }
+
+            & powershell.exe @bundleArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if ($pfxFile -and (Test-Path -LiteralPath $pfxFile)) {
+              Remove-Item -LiteralPath $pfxFile -Force -ErrorAction SilentlyContinue
+              Write-Host "Removed ephemeral CI PFX file."
+            }
+          }
+
+          $zips = @(Get-ChildItem -LiteralPath $outDir -Filter 'deck-amd-adrenalin-*.zip' -File)
+          if ($zips.Count -ne 1) {
+            throw "Expected exactly 1 release ZIP in $outDir, found $($zips.Count)."
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "out_dir=$outDir"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "zip_path=$($zips[0].FullName)"
+
+      - name: Smoke-test produced Release ZIP with Install-Prepatched.ps1 -DryRun
+        if: steps.check.outputs.already_released != 'true' || inputs.force_rebuild == true
+        env:
+          ZIP_PATH: ${{ steps.bundle.outputs.zip_path }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $smokeDir = Join-Path $env:RUNNER_TEMP 'smoke-extract'
+          if (Test-Path -LiteralPath $smokeDir) { Remove-Item -LiteralPath $smokeDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
+
+          $sevenZip = (Get-Command '7z.exe' -ErrorAction SilentlyContinue)
+          $sevenZipPath = if ($sevenZip) { $sevenZip.Source } else { 'C:\Program Files\7-Zip\7z.exe' }
+          & $sevenZipPath x -y $env:ZIP_PATH "-o$smokeDir" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract release ZIP for smoke test." }
+
+          $installerScript = Join-Path $smokeDir 'Install-Prepatched.ps1'
+          if (-not (Test-Path -LiteralPath $installerScript -PathType Leaf)) {
+            throw "Install-Prepatched.ps1 missing from release ZIP root!"
+          }
+
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installerScript -DryRun
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Release ZIP DryRun smoke test passed."
+
+      - name: Create or update GitHub Release
+        if: steps.check.outputs.already_released != 'true' || inputs.force_rebuild == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_VERSION: ${{ steps.check.outputs.version }}
+          TARGET_TAG: ${{ steps.check.outputs.tag }}
+          OUT_DIR: ${{ steps.bundle.outputs.out_dir }}
+          ZIP_PATH: ${{ steps.bundle.outputs.zip_path }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_FORCE: ${{ inputs.force_rebuild }}
+          AUTO_PUBLISH: ${{ vars.AUTO_PUBLISH_RELEASES }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $tag = $env:TARGET_TAG
+          $ver = $env:TARGET_VERSION
+          $title = "AMD Adrenalin $ver for Steam Deck OLED (DEV_1435)"
+          $notesFile = Join-Path $env:OUT_DIR 'release-notes.md'
+          $sumsFile = Join-Path $env:OUT_DIR 'SHA256SUMS.txt'
+          $patchReceipt = Join-Path $env:OUT_DIR 'patch-receipt.json'
+          $buildManifest = Join-Path $env:OUT_DIR 'build-manifest.json'
+
+          $assets = @($env:ZIP_PATH, $sumsFile, $patchReceipt, $buildManifest)
+          foreach ($a in $assets) {
+            if (-not (Test-Path -LiteralPath $a -PathType Leaf)) {
+              throw "Expected release asset missing: $a"
+            }
+          }
+
+          # Determine draft vs published
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $isDraft = ($env:INPUT_DRAFT -ne 'false')
+          } else {
+            $isDraft = ($env:AUTO_PUBLISH -ne 'true')
+          }
+          $isPrerelease = ($env:INPUT_PRERELEASE -eq 'true')
+
+          # Check if release already exists (force_rebuild path)
+          # Temporarily lower ErrorActionPreference so PS 5.1 does not throw NativeCommandError on stderr.
+          $exists = $false
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          try {
+            & gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } finally {
+            $ErrorActionPreference = $prevEap
+          }
+
+          if ($exists -and $env:INPUT_FORCE -eq 'true') {
+            Write-Host "Updating existing release $tag (force_rebuild=true)..."
+            & gh release upload $tag @assets --clobber --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
+
+            $editArgs = @('release', 'edit', $tag, '--title', $title, '--notes-file', $notesFile, '--repo', $env:GITHUB_REPOSITORY)
+            if ($isDraft) { $editArgs += '--draft' } else { $editArgs += '--draft=false' }
+            if ($isPrerelease) { $editArgs += '--prerelease' } else { $editArgs += '--prerelease=false' }
+            & gh @editArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)" }
+          } else {
+            Write-Host "Creating GitHub Release $tag (draft=$isDraft, prerelease=$isPrerelease)..."
+            $createArgs = @(
+              'release', 'create', $tag,
+              '--title', $title,
+              '--notes-file', $notesFile,
+              '--repo', $env:GITHUB_REPOSITORY
+            )
+            if ($isDraft) { $createArgs += '--draft' }
+            if ($isPrerelease) { $createArgs += '--prerelease' }
+            $createArgs += $assets
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+          }
+
+          $modeLabel = if ($isDraft) { 'Draft' } else { 'Published' }
+          $summary = @(
+            "### GitHub Release $tag ($modeLabel)"
+            ""
+            "- **Adrenalin Version:** ``$ver``"
+            "- **Bundle:** ``$(Split-Path -Leaf $env:ZIP_PATH)``"
+            "- **Attached Assets:** ZIP bundle, ``SHA256SUMS.txt``, ``patch-receipt.json``, ``build-manifest.json``"
+          ) -join "`n"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary

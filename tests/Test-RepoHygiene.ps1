@@ -93,6 +93,7 @@ $requiredFiles = @(
     'docs/FEATURES.md',
     'docs/TROUBLESHOOTING.md',
     '.github/workflows/ci.yml',
+    '.github/workflows/release-driver.yml',
     'tests/Test-RepoHygiene.ps1',
     'tests/Test-PatcherUnit.ps1'
 )

@@ -14,7 +14,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('', 'help', 'doctor', 'build', 'install', 'ui', 'verify', 'rollback', 'clean')]
+    [ValidateSet('', 'help', 'doctor', 'check-updates', 'build', 'release', 'install', 'ui', 'verify', 'rollback', 'clean')]
     [string]$Command = '',
 
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -36,13 +36,15 @@ function Show-Usage {
     Write-Host '  .\Invoke-DeckAmd.ps1 <command> [options]'
     Write-Host ''
     Write-Host 'Commands:' -ForegroundColor Yellow
-    Write-Host '  doctor    Check hardware ID, OS, Test-Signing, Secure Boot, free space, and build tools'
-    Write-Host '  build     Download/extract official AMD installer, patch KMD, build INF & test-sign catalog'
-    Write-Host '  install   [Admin] Trust local cert, stage sidecars, install via DIIRFLAG_INSTALL_AS_SET'
-    Write-Host '  ui        [Admin] Install official Adrenalin UI (pass -DisablePowerSaverCap to uncap 90 Hz)'
-    Write-Host '  verify    Read-only post-boot check: 10/10 3D APIs, ADL2 unlocks, VCN3 AMF/DXVA, Event Log'
-    Write-Host '  rollback  [Admin] Manual rollback to stock Valve u0403558.inf (or -TargetInf oemXX.inf)'
-    Write-Host '  clean     Remove temporary .work\ build artifacts (leaves installed driver & cert intact)'
+    Write-Host '  doctor         Check hardware ID, OS, Test-Signing, Secure Boot, free space, and build tools'
+    Write-Host '  check-updates  Query official AMD Adrenalin WHQL releases (and optionally check GitHub Releases)'
+    Write-Host '  build          Download/extract official AMD installer, patch KMD, build INF & test-sign catalog'
+    Write-Host '  release        Build a self-contained prepatched/presigned GitHub Release ZIP + checksums + notes'
+    Write-Host '  install        [Admin] Trust local cert, stage sidecars, install via DIIRFLAG_INSTALL_AS_SET'
+    Write-Host '  ui             [Admin] Install official Adrenalin UI (pass -DisablePowerSaverCap to uncap 90 Hz)'
+    Write-Host '  verify         Read-only post-boot check: 10/10 3D APIs, ADL2 unlocks, VCN3 AMF/DXVA, Event Log'
+    Write-Host '  rollback       [Admin] Manual rollback to stock Valve u0403558.inf (or -TargetInf oemXX.inf)'
+    Write-Host '  clean          Remove temporary .work\ build artifacts (leaves installed driver & cert intact)'
     Write-Host ''
 }
 
@@ -108,9 +110,11 @@ switch ($Command) {
         Invoke-Clean -IncludeDownloads:$incDl
         exit 0
     }
-    'build'    { Invoke-ForwardedScript (Join-Path $srcDir 'Build-Package.ps1') $ForwardArgs }
-    'install'  { Invoke-ForwardedScript (Join-Path $srcDir 'Install-Driver.ps1') $ForwardArgs }
-    'ui'       { Invoke-ForwardedScript (Join-Path $srcDir 'Install-AdrenalinUI.ps1') $ForwardArgs }
-    'verify'   { Invoke-ForwardedScript (Join-Path $srcDir 'Verify-PostBoot.ps1') $ForwardArgs }
-    'rollback' { Invoke-ForwardedScript (Join-Path $srcDir 'Rollback-Driver.ps1') $ForwardArgs }
+    'check-updates' { Invoke-ForwardedScript (Join-Path $srcDir 'Check-AmdRelease.ps1') $ForwardArgs }
+    'build'         { Invoke-ForwardedScript (Join-Path $srcDir 'Build-Package.ps1') $ForwardArgs }
+    'release'       { Invoke-ForwardedScript (Join-Path $srcDir 'Build-ReleaseBundle.ps1') $ForwardArgs }
+    'install'       { Invoke-ForwardedScript (Join-Path $srcDir 'Install-Driver.ps1') $ForwardArgs }
+    'ui'            { Invoke-ForwardedScript (Join-Path $srcDir 'Install-AdrenalinUI.ps1') $ForwardArgs }
+    'verify'        { Invoke-ForwardedScript (Join-Path $srcDir 'Verify-PostBoot.ps1') $ForwardArgs }
+    'rollback'      { Invoke-ForwardedScript (Join-Path $srcDir 'Rollback-Driver.ps1') $ForwardArgs }
 }

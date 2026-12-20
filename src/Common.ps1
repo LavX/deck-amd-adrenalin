@@ -302,6 +302,7 @@ function Test-CatalogIntegrity {
         [Parameter(Mandatory)][string]$CatalogPath,
         [Parameter(Mandatory)][string]$PackageDirectory,
         [Parameter(Mandatory)][string]$ExpectedThumbprint,
+        [string[]]$FilePaths,
         [string]$SignToolPath
     )
     Assert-FileLeaf $CatalogPath 'Catalog file'
@@ -311,6 +312,14 @@ function Test-CatalogIntegrity {
     }
     if ([string]$catSig.Status -notin @('Valid', 'UnknownError')) {
         throw "Catalog signature invalid: $($catSig.Status) ($($catSig.StatusMessage))"
+    }
+
+    $targetFiles = if ($null -ne $FilePaths -and $FilePaths.Count -gt 0) {
+        @($FilePaths | ForEach-Object { [IO.Path]::GetFullPath($_) })
+    } else {
+        @(Get-ChildItem -LiteralPath $PackageDirectory -File -Recurse |
+            Where-Object { $_.FullName -ne [IO.Path]::GetFullPath($CatalogPath) } |
+            Select-Object -ExpandProperty FullName)
     }
 
     if (-not [string]::IsNullOrWhiteSpace($SignToolPath) -and (Test-Path -LiteralPath $SignToolPath -PathType Leaf)) {
@@ -323,17 +332,16 @@ function Test-CatalogIntegrity {
             $saved = $ErrorActionPreference
             try {
                 $ErrorActionPreference = 'Continue'
-                $files = @(Get-ChildItem -LiteralPath $PackageDirectory -File -Recurse | Where-Object { $_.FullName -ne [IO.Path]::GetFullPath($CatalogPath) })
-                foreach ($f in $files) {
-                    $out = @(& $SignToolPath verify /pa /c $CatalogPath $f.FullName 2>&1 | ForEach-Object { "$_" })
+                foreach ($fp in $targetFiles) {
+                    $out = @(& $SignToolPath verify /pa /c $CatalogPath $fp 2>&1 | ForEach-Object { "$_" })
                     if ($LASTEXITCODE -ne 0) {
-                        throw "signtool catalog verification failed for $($f.Name): $($out -join ' | ')"
+                        throw "signtool catalog verification failed for $([IO.Path]::GetFileName($fp)): $($out -join ' | ')"
                     }
                 }
             } finally {
                 $ErrorActionPreference = $saved
             }
-            return [ordered]@{ Method = 'signtool /pa /c'; CertTrustedLocally = $true; Verified = $true }
+            return [ordered]@{ Method = 'signtool /pa /c'; CertTrustedLocally = $true; CheckedMembers = $targetFiles.Count; Verified = $true }
         }
     }
 
@@ -420,12 +428,7 @@ public static class DeckWinTrustCatalog {
 '@
         Add-Type -TypeDefinition $catCs -ErrorAction Stop
     }
-    $filesToCheck = @(
-        Get-ChildItem -LiteralPath $PackageDirectory -File -Recurse |
-            Where-Object { $_.FullName -ne [IO.Path]::GetFullPath($CatalogPath) } |
-            Select-Object -ExpandProperty FullName
-    )
-    $checkedCount = [DeckWinTrustCatalog]::VerifyMembers([IO.Path]::GetFullPath($CatalogPath), [string[]]$filesToCheck)
+    $checkedCount = [DeckWinTrustCatalog]::VerifyMembers([IO.Path]::GetFullPath($CatalogPath), [string[]]$targetFiles)
     return [ordered]@{ Method = 'WinTrust CryptCAT (SHA256)'; CertTrustedLocally = ([string]$catSig.Status -eq 'Valid'); CheckedMembers = $checkedCount; Verified = $true }
 }
 
@@ -547,4 +550,172 @@ function Get-InfSourceDisksFiles {
         $names += $parts[0].Trim()
     }
     return @($names)
+}
+
+function Expand-AmdInstaller {
+    param(
+        [Parameter(Mandatory)][string]$InstallerPath,
+        [Parameter(Mandatory)][string]$OutDir,
+        [Parameter(Mandatory)][string]$SevenZipPath,
+        [switch]$Display2Only,
+        [switch]$ExcludeUiInstallers
+    )
+    Assert-FileLeaf $InstallerPath 'AMD Adrenalin installer'
+    Assert-FileLeaf $SevenZipPath '7-Zip executable'
+    if (-not (Test-Path -LiteralPath $OutDir -PathType Container)) {
+        $null = New-Item -ItemType Directory -Path $OutDir -Force
+    }
+
+    $selectors = if ($Display2Only) {
+        @('Packages\Drivers\Display2\*', 'Config\InstallManifest.json')
+    } else {
+        @('Packages\Drivers\Display2\WT6A_INF\*', 'Bin64\AMDSoftwareCompatibilityTool.exe', 'Bin64\ADDL_Common.dll', 'Config\InstallManifest.json')
+    }
+    $exclusions = @()
+    if ($ExcludeUiInstallers) {
+        # Exclude only ccc2_install.exe (archive-only UI installer, NOT in SourceDisksFiles).
+        # Keep amdinstallmanager.msi because u*.inf declares it in [SourceDisksFiles] and Inf2Cat requires it.
+        $exclusions += @('-x!*ccc2_install.exe')
+    }
+
+    $argsList = @('x', '-y', '-aoa', ("-o{0}" -f $OutDir), [IO.Path]::GetFullPath($InstallerPath)) + $selectors + $exclusions
+    & $SevenZipPath @argsList
+    if ($LASTEXITCODE -ne 0) {
+        throw "7z.exe extraction failed with exit code $LASTEXITCODE."
+    }
+
+    # Fallback for RDNA 1/2-only single-branch installers (-a.exe) without Display2
+    if (-not (Test-Path -LiteralPath (Join-Path $OutDir 'Packages\Drivers\Display2\WT6A_INF') -PathType Container)) {
+        $fbArgs = @('x', '-y', '-aoa', ("-o{0}" -f $OutDir), [IO.Path]::GetFullPath($InstallerPath), 'Packages\Drivers\Display\*') + $exclusions
+        & $SevenZipPath @fbArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "7z.exe fallback extraction of Packages\Drivers\Display\* failed ($LASTEXITCODE)."
+        }
+    }
+}
+
+function Import-TemporaryPfxCert {
+    param(
+        [Parameter(Mandatory)][string]$PfxPath,
+        [string]$PfxPassword = ''
+    )
+    Assert-FileLeaf $PfxPath 'Signing PFX file'
+    $flags = [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet -bor
+             [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet
+    $cert = New-Object Security.Cryptography.X509Certificates.X509Certificate2($PfxPath, $PfxPassword, $flags)
+    if (-not $cert.HasPrivateKey) { throw 'Imported PFX certificate has no private key.' }
+    if ($cert.NotAfter -le (Get-Date)) { throw 'Imported PFX certificate has expired.' }
+    $store = New-Object Security.Cryptography.X509Certificates.X509Store('My', 'CurrentUser')
+    $store.Open('ReadWrite')
+    $existed = (@($store.Certificates | Where-Object { $_.Thumbprint -eq $cert.Thumbprint }).Count -gt 0)
+    if (-not $existed) {
+        $store.Add($cert)
+    }
+    $store.Close()
+    $storeCert = Get-Item -LiteralPath ("Cert:\CurrentUser\My\$($cert.Thumbprint)")
+    return [ordered]@{
+        Certificate = $storeCert
+        Thumbprint = $storeCert.Thumbprint
+        AddedTemporarily = (-not $existed)
+    }
+}
+
+function Remove-TemporaryPfxCert {
+    param([string]$Thumbprint)
+    if ([string]::IsNullOrWhiteSpace($Thumbprint)) { return }
+    $store = New-Object Security.Cryptography.X509Certificates.X509Store('My', 'CurrentUser')
+    $store.Open('ReadWrite')
+    try {
+        foreach ($c in @($store.Certificates | Where-Object { $_.Thumbprint -eq $Thumbprint })) {
+            $store.Remove($c)
+        }
+    } finally {
+        $store.Close()
+    }
+}
+
+function Invoke-SignDisplayPackage {
+    param(
+        [Parameter(Mandatory)][string]$DisplayRoot,
+        [Parameter(Mandatory)][string]$InfName,
+        [Parameter(Mandatory)][string]$CatalogName,
+        [Parameter(Mandatory)][string]$PayloadDirName,
+        [Parameter(Mandatory)][Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
+        [Parameter(Mandatory)][string]$Inf2CatPath,
+        [string]$SignToolPath,
+        [string]$CerFileName = 'deck-amd-local-test.cer'
+    )
+    $destInfPath = Join-Path $DisplayRoot $InfName
+    $destPayloadDir = Join-Path $DisplayRoot $PayloadDirName
+    $destKmdPath = Join-Path $destPayloadDir 'amdkmdag.sys'
+    $destCatPath = Join-Path $DisplayRoot $CatalogName
+    $cerPath = Join-Path $DisplayRoot $CerFileName
+
+    Assert-FileLeaf $destInfPath 'Display INF'
+    Assert-FileLeaf $destKmdPath 'Patched KMD'
+    Assert-FileLeaf $Inf2CatPath 'Inf2Cat.exe'
+
+    Export-LocalCertPublicCer -Certificate $Certificate -OutCerPath $cerPath
+    Invoke-SignDriverFile -FilePath $destKmdPath -Certificate $Certificate -SignToolPath $SignToolPath
+
+    # Build .cat in a short isolated temp dir to stay under Inf2Cat's 99-char path limit
+    $shortTempBase = Join-Path $env:TEMP ('dka-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+    try {
+        $catPayload = Join-Path $shortTempBase $PayloadDirName
+        if ($catPayload.Length -gt 99) {
+            $shortTempBase = Join-Path ([IO.Path]::GetPathRoot($DisplayRoot)) ('dka-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+            $catPayload = Join-Path $shortTempBase $PayloadDirName
+        }
+        $null = New-Item -ItemType Directory -Path $catPayload -Force
+
+        $srcVol = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($destInfPath))
+        $tmpVol = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($shortTempBase))
+        $sameVol = ($srcVol -ieq $tmpVol)
+        if ($sameVol) {
+            $null = New-Item -ItemType HardLink -Path (Join-Path $shortTempBase $InfName) -Target $destInfPath
+        } else {
+            Copy-Item -LiteralPath $destInfPath -Destination (Join-Path $shortTempBase $InfName) -Force
+        }
+        foreach ($f in @(Get-ChildItem -LiteralPath $destPayloadDir -File)) {
+            $dst = Join-Path $catPayload $f.Name
+            if ($sameVol) {
+                $null = New-Item -ItemType HardLink -Path $dst -Target $f.FullName
+            } else {
+                Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
+            }
+        }
+
+        $saved = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $inf2CatOut = @(& $Inf2CatPath ("/driver:{0}" -f $shortTempBase) /os:10_X64 /uselocaltime 2>&1 | ForEach-Object { "$_" })
+            $inf2CatCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $saved
+        }
+        $workCat = Join-Path $shortTempBase $CatalogName
+        if ($inf2CatCode -ne 0 -or -not (Test-Path -LiteralPath $workCat -PathType Leaf)) {
+            throw "Inf2Cat.exe failed ($inf2CatCode): $($inf2CatOut -join ' | ')"
+        }
+
+        Invoke-SignDriverFile -FilePath $workCat -Certificate $Certificate -SignToolPath $SignToolPath
+        $catVerify = Test-CatalogIntegrity -CatalogPath $workCat -PackageDirectory $shortTempBase -ExpectedThumbprint $Certificate.Thumbprint -SignToolPath $SignToolPath
+        Copy-Item -LiteralPath $workCat -Destination $destCatPath -Force
+    } finally {
+        if (Test-Path -LiteralPath $shortTempBase) {
+            Remove-Item -LiteralPath $shortTempBase -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    return [ordered]@{
+        CatalogPath = $destCatPath
+        CatalogSha256 = Get-FileSha256 $destCatPath
+        CatalogBytes = (Get-Item -LiteralPath $destCatPath).Length
+        SignedKmdSha256 = Get-FileSha256 $destKmdPath
+        SignedKmdBytes = (Get-Item -LiteralPath $destKmdPath).Length
+        CerFileName = $CerFileName
+        SignerSubject = $Certificate.Subject
+        SignerThumbprint = $Certificate.Thumbprint
+        CatalogVerification = $catVerify
+    }
 }

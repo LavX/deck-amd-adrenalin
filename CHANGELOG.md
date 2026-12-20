@@ -8,9 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - **Zero-Dependency Windows PowerShell 5.1 CLI Toolkit (`Invoke-DeckAmd.ps1`):**
-  - Unified subcommands: `doctor`, `build`, `install`, `ui`, `verify`, `rollback`, `clean`.
+  - Unified subcommands: `doctor`, `build`, `install`, `ui`, `verify`, `rollback`, `clean`, `check-updates`, `release`.
   - Automatic discovery and optional bootstrap of `7z.exe` (via `winget`) and Microsoft's official `Inf2Cat.exe` (via NuGet `Microsoft.Windows.WDK.x64` without installing the multi-GB WDK MSI).
-  - Per-machine local test-signing certificate generation (`New-SelfSignedCertificate`) and native SHA-256 Authenticode/catalog signing (`Set-AuthenticodeSignature` + `signtool.exe` fallback) with zero shared keys.
+  - Per-machine local test-signing certificate generation (`New-SelfSignedCertificate`) and native SHA-256 Authenticode/catalog signing (`Set-AuthenticodeSignature` + native WinTrust `CryptCAT` verification) with zero shared keys.
+- **Automated GitHub Releases & 1-Click Prepatched Bundles:**
+  - `src/Check-AmdRelease.ps1`: Auto-discovers latest official AMD Adrenalin WHQL `win11-c.exe` installers from `drivers.amd.com` and checks existing GitHub Release tags.
+  - `src/Build-ReleaseBundle.ps1`: Packages compact, self-contained prepatched driver ZIPs (`Display2`-only selective extraction, `SHA256SUMS.txt`, `patch-receipt.json`, `build-manifest.json`, `release-notes.md`), supporting both default unsigned local-sign bundles and optional CI PFX pre-signing.
+  - `src/Install-Prepatched.ps1`: 1-command installer shipped inside every Release ZIP that automatically generates a per-machine local cert, builds/signs `amddeckoled.cat`, verifies `133/133` WinTrust `CryptCAT` members, and stages the driver set via `DiInstallDriverW(DIIRFLAG_INSTALL_AS_SET)`.
+  - `.github/workflows/release-driver.yml`: Weekly scheduled + manual `workflow_dispatch` GitHub Actions release pipeline with Authenticode verification, KMD patcher gate, and `Install-Prepatched.ps1 -DryRun` smoke testing.
 - **Pure PS5.1 + Inline C# KMD Patcher (`src/Patch-VanGoghKmd.ps1`):**
   - Pinned recipe mode (`recipes/26.12.1.json`) and portable `25.10.45.xx` Auto-pattern mode with fail-fast `UNSUPPORTED BRANCH` guard against RDNA 3/4 `26.20` KMDs.
   - Clean PE Authenticode certificate-table stripping and native PE `CheckSum` recomputation.

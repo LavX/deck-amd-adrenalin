@@ -36,7 +36,7 @@ Read carefully before installing:
 - **Target Hardware:** Valve **Steam Deck OLED** (`Galileo`, `PCI\VEN_1002&DEV_1435`, Sephiroth 6nm Van Gogh APU) running **Windows 11 x64** (tested on 25H2, BIOS `F7G0112`, 4 GB UMA VRAM).
 - **Test-Signing ON & Secure Boot OFF Required:** Modifying even 1 byte of `amdkmdag.sys` invalidates AMD/Microsoft's WHQL catalog. Windows must have **Secure Boot disabled** in UEFI and **Test-Signing enabled** (`bcdedit /set testsigning on` + reboot).
 - **Kernel Anti-Cheat Incompatibility:** Games using strict kernel-level anti-cheat systems that reject Windows Test-Signing (**Riot Vanguard, BattlEye, Easy Anti-Cheat, FACEIT, Ricochet, etc.**) **will not run** under Test-Signing. Do not use this toolkit if you need kernel anti-cheat compatibility.
-- **Zero Redistributed Binaries:** This repository contains **zero** AMD, Valve, Microsoft, or OEM binaries and **zero** signing keys. Official AMD installers are downloaded directly from `drivers.amd.com` on your machine, verified via Authenticode + SHA-256, and signed using a per-machine self-signed certificate generated locally in your Windows cert store.
+- **Clean Git Source Repository:** The Git repository contains **zero** AMD, Valve, Microsoft, or OEM binaries and **zero** signing keys. You can either build directly from official `drivers.amd.com` installers on your Deck, or use a prepatched GitHub Release bundle built automatically by GitHub Actions (with per-machine local signing on your Deck by default).
 - **Cold Shutdown Required for Activation:** Do **not** use Restart after `install`. The `25.10.45.xx` KMD requires `DIIRFLAG_INSTALL_AS_SET` staging followed by a **full cold shutdown** (`shutdown /s /t 0`) so hardware initializes cleanly without Code 43.
 - **No Automatic Rollback Timers:** Rollback is strictly explicit and manual via `.\Invoke-DeckAmd.ps1 rollback` (works in normal Windows and Safe Mode).
 
@@ -44,7 +44,42 @@ Read carefully before installing:
 
 ## Quick Start
 
-Open an **elevated (Administrator) Windows PowerShell 5.1** window in the repository folder:
+### Option A: Quick Install from Prepatched GitHub Releases (Fastest)
+
+If you don't want to download the ~1.7 GB full AMD installer on your Deck:
+
+1. Download `deck-amd-adrenalin-<version>-oled-prepatched.zip` (and verify its hash against `SHA256SUMS.txt`) from the [GitHub Releases](https://github.com/LavX/deck-amd-adrenalin/releases) page.
+2. Extract the ZIP to a short path (e.g., `C:\DeckAmd`).
+3. Open an **elevated (Administrator) Windows PowerShell 5.1** window inside the extracted folder and run:
+
+```powershell
+# Automatically creates your own per-machine local test-signing cert, builds & signs
+# amddeckoled.cat, verifies 133/133 catalog members via WinTrust CryptCAT, trusts your
+# local cert, and stages the driver set via DiInstallDriverW(DIIRFLAG_INSTALL_AS_SET).
+.\Install-Prepatched.ps1
+```
+
+4. Perform a **FULL COLD SHUTDOWN** (do **NOT** click Restart):
+
+```powershell
+shutdown /s /t 0
+```
+
+Wait ~10 seconds after the Deck powers off completely, then press the Power button.
+
+5. After booting back into Windows, verify the live driver, all 10 Graphics APIs, ADL2 feature unlocks, and VCN3 hardware video:
+
+```powershell
+.\tools\Verify-PostBoot.ps1
+```
+
+*(Note: Prepatched driver ZIPs omit the large `ccc2_install.exe` UI installer to stay compact. To install or update the matching Adrenalin Software UI and uncap the 90 Hz display, run `.\Invoke-DeckAmd.ps1 ui -DisablePowerSaverCap` from the repo or run AMD's `ccc2_install.exe`.)*
+
+---
+
+### Option B: Build & Install Locally from Source
+
+Open an **elevated (Administrator) Windows PowerShell 5.1** window in the cloned repository folder:
 
 ```powershell
 # 1. Check prerequisites (Deck OLED DEV_1435, TestSigning, Secure Boot, tools, disk space)
@@ -101,7 +136,22 @@ To target a specific DriverStore INF instead of auto-detecting Valve's stock dri
 | `.\Invoke-DeckAmd.ps1 ui` | **Yes** | Installs matching official `ccc2_install.exe` via `AMDSoftwareCompatibilityTool.exe`; pass `-DisablePowerSaverCap` to uncap 90 Hz OLED. |
 | `.\Invoke-DeckAmd.ps1 verify` | No | Verifies active KMD/DriverStore hash, Event Log health, x64/x86 D3D9/11/12/Vulkan/OpenGL, live ADL2 capabilities, and VCN3 DXVA/AMF. |
 | `.\Invoke-DeckAmd.ps1 rollback` | **Yes** | Manual rollback to stock Valve `u0403558.inf` (or `-TargetInf oemXX.inf`). |
+| `.\Invoke-DeckAmd.ps1 check-updates` | No | Checks `drivers.amd.com` for the latest official WHQL `win11-c.exe` Adrenalin release (and optional GitHub Release tag status). |
+| `.\Invoke-DeckAmd.ps1 release` | No | Builds a compact, self-contained prepatched Release ZIP (`Display2`-only), `SHA256SUMS.txt`, `patch-receipt.json`, `build-manifest.json`, and `release-notes.md`. |
 | `.\Invoke-DeckAmd.ps1 clean` | No | Cleans temporary `.work/` staging artifacts (leaves installed driver and certificates untouched). |
+
+---
+
+## Automated GitHub Actions Release Pipeline
+
+[`.github/workflows/release-driver.yml`](.github/workflows/release-driver.yml) automates building and verifying prepatched driver bundles on `windows-latest`:
+
+- **Triggers:** Runs automatically every **Monday at 06:00 UTC** (`schedule`) and on demand via **Actions → Build & Release Prepatched Driver → Run workflow** (`workflow_dispatch` with `amd_version`, `patch_mode`, `draft`, `prerelease`, `force_rebuild`).
+- **Verification Gates:** Runs `Test-RepoHygiene.ps1` + `Test-PatcherUnit.ps1`, verifies AMD's Authenticode signature on the downloaded `drivers.amd.com` installer, selectively extracts `Display2` only, validates the KMD patcher gate, builds the bundle, and smoke-tests the produced ZIP with `Install-Prepatched.ps1 -DryRun` before publishing.
+- **Default Safe Mode (Zero Secrets Needed):** Produces an **unsigned prepatched ZIP** (`deck-amd-adrenalin-<ver>-oled-prepatched.zip`) as a **draft** GitHub Release. Each user's Steam Deck generates and signs with its own per-machine local test certificate via `Install-Prepatched.ps1` (zero shared root trust).
+- **Optional Maintainer Configuration:**
+  - Set repository variable `AUTO_PUBLISH_RELEASES = true` to publish scheduled releases automatically instead of creating drafts.
+  - Optionally set repository secrets `SIGNING_PFX_BASE64` and `SIGNING_PFX_PASSWORD` to emit pre-signed bundles (`deck-amd-adrenalin-<ver>-oled-presigned.zip`); the ephemeral PFX is deleted immediately in a `finally` block. See [SECURITY.md](SECURITY.md) for tradeoffs.
 
 ---
 
@@ -122,6 +172,7 @@ To target a specific DriverStore INF instead of auto-detecting Valve's stock dri
 - Independent community research that helped illuminate Windows-on-Deck driver behavior and deserves recognition includes [`wzpyh/steamdeck-windows-drivers`](https://github.com/wzpyh/steamdeck-windows-drivers), the `Ally2Deck` lineage (`otti83`, `4PERTURE`, `SuperSkypper`, `steminvader`), and the `r/WindowsOnDeck` community.
 - AMD, Radeon, Adrenalin, FidelityFX, and FreeSync are trademarks of Advanced Micro Devices, Inc. Steam Deck and SteamOS are trademarks of Valve Corporation. This project is unaffiliated with AMD or Valve.
 
-## License
+## License & Redistribution Note
 
-Licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for the full verbatim license text.
+- All source code, PowerShell scripts, patch recipes, tests, workflows, and documentation in this repository are licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for the full verbatim license text.
+- **Zero proprietary binaries are committed to Git.** Any AMD driver binaries packaged in optional GitHub Release bundles remain proprietary to **Advanced Micro Devices, Inc.** and are subject to AMD's software license terms.

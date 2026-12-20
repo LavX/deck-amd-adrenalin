@@ -1,16 +1,17 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    End-to-end offline builder & local test-signer for Steam Deck OLED AMD Adrenalin packages.
+    End-to-end offline builder & optional local/CI test-signer for Steam Deck OLED AMD Adrenalin packages.
 .DESCRIPTION
     1. Downloads official AMD Adrenalin installer from drivers.amd.com (or uses -InstallerPath / -ExtractedDir).
-    2. Extracts Display2 payload + sidecars + Bin64 UI helper via 7z.exe.
-    3. Patches Display2 amdkmdag.sys via src\Patch-VanGoghKmd.ps1 (Recipe mode or Auto 25.10.45.xx pattern mode).
+    2. Extracts Display2 payload + sidecars via 7z.exe (-Display2Only slashes extraction to ~1.2 GB).
+    3. Patches Display2 amdkmdag.sys via src\Patch-VanGoghKmd.ps1 (Auto/Recipe/Pattern mode).
     4. Generates self-contained amddeckoled.inf via src\New-DeckOledInf.ps1 (zero OEM INF dependency).
-    5. Assembles .work\signed\Display\ with patched KMD, untouched AMD-signed UMDs, and 5 Microsoft-signed sidecars.
-    6. Creates amddeckoled.cat via Inf2Cat.exe (using a short temp directory to stay under Inf2Cat's 99-char limit).
-    7. Test-signs amdkmdag.sys and amddeckoled.cat with a per-machine local cert, verifies catalog closure,
-       exports the public .cer, and writes build-manifest.json.
+    5. Assembles <WorkDir>\signed\Display\ (or <WorkDir>\unsigned\Display\ when -SkipSigning) with patched KMD,
+       untouched AMD-signed UMDs, 5 Microsoft-signed sidecars, and patch-receipt.json.
+    6. Unless -SkipSigning is passed: creates amddeckoled.cat via Inf2Cat.exe, signs KMD + .cat with a
+       per-machine local cert (or temporary -PfxPath / -PfxPassword for CI), verifies 133/133 members via
+       WinTrust CryptCAT, and writes build-manifest.json.
 #>
 [CmdletBinding()]
 param(
@@ -19,9 +20,13 @@ param(
     [string]$ExtractedDir,
     [string]$WorkDir,
     [string]$CertificateThumbprint,
+    [string]$PfxPath,
+    [string]$PfxPassword = '',
     [Alias('Mode')]
     [ValidateSet('Auto', 'Recipe', 'Pattern')]
     [string]$PatchMode = 'Auto',
+    [switch]$Display2Only,
+    [switch]$SkipSigning,
     [switch]$AutoBootstrap,
     [switch]$ForceRebuild
 )
@@ -70,12 +75,16 @@ function Copy-OrHardLink {
     }
 }
 
-# 1. Resolve / acquire tools (7z only needed if we have to extract; Inf2Cat always needed)
-$inf2CatPath = Find-Inf2Cat -AutoBootstrap:$AutoBootstrap
-if (-not $inf2CatPath) {
-    throw 'Inf2Cat.exe not found. Re-run with -AutoBootstrap to download Microsoft.Windows.WDK.x64 from NuGet automatically, or install the Windows WDK.'
+# 1. Resolve tools (Inf2Cat is only required when signing)
+$inf2CatPath = $null
+$signToolPath = $null
+if (-not $SkipSigning) {
+    $inf2CatPath = Find-Inf2Cat -AutoBootstrap:$AutoBootstrap
+    if (-not $inf2CatPath) {
+        throw 'Inf2Cat.exe not found. Re-run with -AutoBootstrap to download Microsoft.Windows.WDK.x64 from NuGet automatically, or install the Windows WDK.'
+    }
+    $signToolPath = Find-SignTool
 }
-$signToolPath = Find-SignTool
 
 # 2. Obtain extracted AMD Display2 tree
 $extractedRoot = $null
@@ -119,21 +128,8 @@ if (-not [string]::IsNullOrWhiteSpace($ExtractedDir)) {
 
     if (-not $alreadyExtracted) {
         if (Test-Path -LiteralPath $extractedRoot) { Remove-Item -LiteralPath $extractedRoot -Recurse -Force }
-        $null = New-Item -ItemType Directory -Path $extractedRoot -Force
-        Write-Host "Extracting Display2 driver & Bin64 UI helper from $InstallerPath ..." -ForegroundColor Cyan
-        # Extract Display2 (or Display for RDNA1/2-only installer) + Bin64 compatibility tool
-        & $sevenZip x -y -aoa "-o$extractedRoot" ([IO.Path]::GetFullPath($InstallerPath)) `
-            'Packages\Drivers\Display2\WT6A_INF\*' `
-            'Bin64\AMDSoftwareCompatibilityTool.exe' `
-            'Bin64\ADDL_Common.dll'
-        if ($LASTEXITCODE -ne 0) {
-            throw "7z.exe extraction failed with exit code $LASTEXITCODE."
-        }
-        # Fallback if installer was RDNA1/2-only (-a.exe) without Display2
-        if (-not (Test-Path -LiteralPath (Join-Path $extractedRoot 'Packages\Drivers\Display2\WT6A_INF') -PathType Container)) {
-            & $sevenZip x -y -aoa "-o$extractedRoot" ([IO.Path]::GetFullPath($InstallerPath)) 'Packages\Drivers\Display\WT6A_INF\*'
-            if ($LASTEXITCODE -ne 0) { throw "7z.exe fallback extraction of Display\WT6A_INF failed ($LASTEXITCODE)." }
-        }
+        Write-Host "Extracting AMD Display2 payload from $InstallerPath (Display2Only=$([bool]$Display2Only))..." -ForegroundColor Cyan
+        Expand-AmdInstaller -InstallerPath $InstallerPath -OutDir $extractedRoot -SevenZipPath $sevenZip -Display2Only:$Display2Only -ExcludeUiInstallers:$Display2Only
     }
 }
 
@@ -163,20 +159,26 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $patchedKmdPath -PathTy
 }
 $patchedKmdUnsignedSha = Get-FileSha256 $patchedKmdPath
 
-# 4. Assemble signed\Display\ package directory
-$signedRoot = Join-Path $WorkDir 'signed\Display'
-if (Test-Path -LiteralPath $signedRoot) {
-    Remove-Item -LiteralPath $signedRoot -Recurse -Force
+# 4. Assemble Display\ package directory
+$outSubdir = if ($SkipSigning) { 'unsigned\Display' } else { 'signed\Display' }
+$displayRoot = Join-Path $WorkDir $outSubdir
+if (Test-Path -LiteralPath $displayRoot) {
+    Remove-Item -LiteralPath $displayRoot -Recurse -Force
 }
-$destPayloadDir = Join-Path $signedRoot $src.PayloadDirName
+$destPayloadDir = Join-Path $displayRoot $src.PayloadDirName
 $null = New-Item -ItemType Directory -Path $destPayloadDir -Force
 
 $infName = 'amddeckoled.inf'
 $catName = 'amddeckoled.cat'
-$destInfPath = Join-Path $signedRoot $infName
+$destInfPath = Join-Path $displayRoot $infName
 $infJson = (& $infGenerator -ExtractedRoot $extractedRoot -OutputPath $destInfPath -CatalogFileName $catName) -join "`n"
 $infInfo = $infJson | ConvertFrom-Json
 Write-Host "Generated $infName ($($infInfo.Bytes) B, SHA256 $($infInfo.Sha256))" -ForegroundColor Green
+
+# Copy patch-receipt.json into Display\ for transparency & downstream verification
+if (Test-Path -LiteralPath $patchReceiptPath -PathType Leaf) {
+    Copy-Item -LiteralPath $patchReceiptPath -Destination (Join-Path $displayRoot 'patch-receipt.json') -Force
+}
 
 # Copy exact [SourceDisksFiles] payload closure (excludes archive-only ccc2_install.exe)
 $expectedMembers = @(Get-InfSourceDisksFiles -InfPath $destInfPath)
@@ -191,12 +193,12 @@ foreach ($member in $expectedMembers) {
     }
 }
 
-# Copy the 5 reachable Microsoft-signed sidecars with exact INF/CAT closure (excludes undeclared archive extras like resource.h)
+# Copy the 5 reachable Microsoft-signed sidecars with exact INF/CAT closure
 $sidecars = @('amdfdans', 'amdfendr', 'amdocl', 'amdwin', 'amdxe')
 $sidecarSummary = [ordered]@{}
 foreach ($sc in $sidecars) {
     $scSrcDir = Join-Path $src.Wt6aRoot $sc
-    $scDstDir = Join-Path $signedRoot $sc
+    $scDstDir = Join-Path $displayRoot $sc
     $null = New-Item -ItemType Directory -Path $scDstDir -Force
     $scInf = @(Get-ChildItem -LiteralPath $scSrcDir -Filter '*.inf' -File)
     $scCat = @(Get-ChildItem -LiteralPath $scSrcDir -Filter '*.cat' -File)
@@ -222,57 +224,37 @@ foreach ($sc in $sidecars) {
     }
 }
 
-# 5. Per-machine local code-signing cert & sign patched amdkmdag.sys
-$cert = Get-OrCreateLocalSigningCert -Thumbprint $CertificateThumbprint
-$cerName = 'deck-amd-local-test.cer'
-$cerPath = Join-Path $signedRoot $cerName
-Export-LocalCertPublicCer -Certificate $cert -OutCerPath $cerPath
-
-$destKmdPath = Join-Path $destPayloadDir 'amdkmdag.sys'
-Write-Host "Test-signing patched amdkmdag.sys with local cert $($cert.Thumbprint)..." -ForegroundColor Cyan
-Invoke-SignDriverFile -FilePath $destKmdPath -Certificate $cert -SignToolPath $signToolPath
-
-# 6. Build amddeckoled.cat in a short isolated temp dir (avoids Inf2Cat's 99-char path limit)
-$shortTempBase = Join-Path $env:TEMP ('dka-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
-$destCatPath = Join-Path $signedRoot $catName
-try {
-    $catPayload = Join-Path $shortTempBase $src.PayloadDirName
-    if ($catPayload.Length -gt 99) {
-        # Ultra-short fallback if user's %TEMP% path is unusually long
-        $shortTempBase = Join-Path ([IO.Path]::GetPathRoot($signedRoot)) ('dka-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
-        $catPayload = Join-Path $shortTempBase $src.PayloadDirName
-    }
-    $null = New-Item -ItemType Directory -Path $catPayload -Force
-    Copy-OrHardLink -Src $destInfPath -Dst (Join-Path $shortTempBase $infName)
-    foreach ($f in @(Get-ChildItem -LiteralPath $destPayloadDir -File)) {
-        Copy-OrHardLink -Src $f.FullName -Dst (Join-Path $catPayload $f.Name)
-    }
-
-    Write-Host "Generating $catName via Inf2Cat.exe..." -ForegroundColor Cyan
-    $saved = $ErrorActionPreference
+# 5. Optional signing (local per-machine cert OR temporary PFX in CI)
+$signInfo = $null
+$tempPfxThumbprint = $null
+if (-not $SkipSigning) {
     try {
-        $ErrorActionPreference = 'Continue'
-        $inf2CatOut = @(& $inf2CatPath ("/driver:{0}" -f $shortTempBase) /os:10_X64 /uselocaltime 2>&1 | ForEach-Object { "$_" })
-        $inf2CatCode = $LASTEXITCODE
+        $cert = $null
+        if (-not [string]::IsNullOrWhiteSpace($PfxPath)) {
+            Write-Host "Importing temporary signing PFX from $PfxPath..." -ForegroundColor Cyan
+            $pfxRes = Import-TemporaryPfxCert -PfxPath $PfxPath -PfxPassword $PfxPassword
+            $cert = $pfxRes.Certificate
+            if ($pfxRes.AddedTemporarily) { $tempPfxThumbprint = $pfxRes.Thumbprint }
+        } else {
+            $cert = Get-OrCreateLocalSigningCert -Thumbprint $CertificateThumbprint
+        }
+        Write-Host "Building catalog and signing with cert $($cert.Thumbprint)..." -ForegroundColor Cyan
+        $signInfo = Invoke-SignDisplayPackage `
+            -DisplayRoot $displayRoot `
+            -InfName $infName `
+            -CatalogName $catName `
+            -PayloadDirName $src.PayloadDirName `
+            -Certificate $cert `
+            -Inf2CatPath $inf2CatPath `
+            -SignToolPath $signToolPath
     } finally {
-        $ErrorActionPreference = $saved
-    }
-    $workCat = Join-Path $shortTempBase $catName
-    if ($inf2CatCode -ne 0 -or -not (Test-Path -LiteralPath $workCat -PathType Leaf)) {
-        throw "Inf2Cat.exe failed ($inf2CatCode): $($inf2CatOut -join ' | ')"
-    }
-
-    Write-Host "Test-signing $catName..." -ForegroundColor Cyan
-    Invoke-SignDriverFile -FilePath $workCat -Certificate $cert -SignToolPath $signToolPath
-    $catVerify = Test-CatalogIntegrity -CatalogPath $workCat -PackageDirectory $shortTempBase -ExpectedThumbprint $cert.Thumbprint -SignToolPath $signToolPath
-    Copy-Item -LiteralPath $workCat -Destination $destCatPath -Force
-} finally {
-    if (Test-Path -LiteralPath $shortTempBase) {
-        Remove-Item -LiteralPath $shortTempBase -Recurse -Force -ErrorAction SilentlyContinue
+        if ($tempPfxThumbprint) {
+            Remove-TemporaryPfxCert -Thumbprint $tempPfxThumbprint
+        }
     }
 }
 
-# 7. Write build-manifest.json
+# 6. Write build-manifest.json
 $payloadHashes = [ordered]@{}
 foreach ($f in @(Get-ChildItem -LiteralPath $destPayloadDir -File | Sort-Object Name)) {
     $payloadHashes[$f.Name] = [ordered]@{
@@ -284,7 +266,8 @@ foreach ($f in @(Get-ChildItem -LiteralPath $destPayloadDir -File | Sort-Object 
 $manifest = [ordered]@{
     Schema = 'deck-amd-adrenalin-manifest/v1'
     BuiltAt = (Get-Date).ToUniversalTime().ToString('o')
-    SignedDisplayRoot = $signedRoot
+    Signed = (-not [bool]$SkipSigning)
+    SignedDisplayRoot = $displayRoot
     ExtractedRoot = $extractedRoot
     DriverVersion = $src.DriverVersion
     DriverDate = $src.DriverDate
@@ -292,27 +275,36 @@ $manifest = [ordered]@{
     ReleaseVersion = $src.ReleaseVersion
     ServiceName = $src.ServiceName
     PayloadDirName = $src.PayloadDirName
-    SignerSubject = $cert.Subject
-    SignerThumbprint = $cert.Thumbprint
-    CertificateCer = $cerName
-    CatalogVerification = $catVerify
+    SignerSubject = if ($signInfo) { $signInfo.SignerSubject } else { $null }
+    SignerThumbprint = if ($signInfo) { $signInfo.SignerThumbprint } else { $null }
+    CertificateCer = if ($signInfo) { $signInfo.CerFileName } else { $null }
+    CatalogVerification = if ($signInfo) { $signInfo.CatalogVerification } else { $null }
     Inf = [ordered]@{ Name = $infName; Bytes = (Get-Item $destInfPath).Length; Sha256 = Get-FileSha256 $destInfPath }
-    Catalog = [ordered]@{ Name = $catName; Bytes = (Get-Item $destCatPath).Length; Sha256 = Get-FileSha256 $destCatPath; MemberCount = $payloadHashes.Count + 1 }
+    Catalog = if ($signInfo) {
+        [ordered]@{ Name = $catName; Bytes = $signInfo.CatalogBytes; Sha256 = $signInfo.CatalogSha256; MemberCount = $payloadHashes.Count + 1 }
+    } else { $null }
     PatchedKmdUnsignedSha256 = $patchedKmdUnsignedSha
-    PatchedKmdSignedSha256 = Get-FileSha256 $destKmdPath
+    PatchedKmdSignedSha256 = if ($signInfo) { $signInfo.SignedKmdSha256 } else { $null }
     PayloadCount = $payloadHashes.Count
     Sidecars = $sidecarSummary
     PayloadFiles = $payloadHashes
 }
 
-$manifestPath = Join-Path $signedRoot 'build-manifest.json'
+$manifestPath = Join-Path $displayRoot 'build-manifest.json'
 [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
 
 Write-Host ''
-Write-Host "BUILD & SIGN PASS: $signedRoot" -ForegroundColor Green
-Write-Host "  Adrenalin : $($manifest.RadeonSoftwareVersion) ($($manifest.DriverVersion))"
-Write-Host "  INF SHA256: $($manifest.Inf.Sha256)"
-Write-Host "  CAT SHA256: $($manifest.Catalog.Sha256) ($($manifest.Catalog.MemberCount) members verified via $($catVerify.Method))"
-Write-Host "  KMD SHA256: $($manifest.PatchedKmdSignedSha256)"
-Write-Host "  Local Cert: $($manifest.SignerThumbprint) ($cerName)"
-Write-Host "Next step (as Admin): .\Invoke-DeckAmd.ps1 install" -ForegroundColor Cyan
+if ($SkipSigning) {
+    Write-Host "BUILD PASS (UNSIGNED PREPATCHED): $displayRoot" -ForegroundColor Green
+    Write-Host "  Adrenalin : $($manifest.RadeonSoftwareVersion) ($($manifest.DriverVersion))"
+    Write-Host "  INF SHA256: $($manifest.Inf.Sha256)"
+    Write-Host "  KMD SHA256: $($manifest.PatchedKmdUnsignedSha256) (unsigned clean PE)"
+} else {
+    Write-Host "BUILD & SIGN PASS: $displayRoot" -ForegroundColor Green
+    Write-Host "  Adrenalin : $($manifest.RadeonSoftwareVersion) ($($manifest.DriverVersion))"
+    Write-Host "  INF SHA256: $($manifest.Inf.Sha256)"
+    Write-Host "  CAT SHA256: $($manifest.Catalog.Sha256) ($($manifest.Catalog.MemberCount) members verified via $($signInfo.CatalogVerification.Method))"
+    Write-Host "  KMD SHA256: $($manifest.PatchedKmdSignedSha256)"
+    Write-Host "  Local Cert: $($manifest.SignerThumbprint) ($($manifest.CertificateCer))"
+    Write-Host 'Next step (as Admin): .\Invoke-DeckAmd.ps1 install' -ForegroundColor Cyan
+}
