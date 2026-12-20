@@ -22,9 +22,12 @@ param(
     [string]$CertificateThumbprint,
     [string]$PfxPath,
     [string]$PfxPassword = '',
+    [ValidateSet('Auto', 'Oled', 'Lcd')]
+    [string]$Sku = 'Auto',
     [Alias('Mode')]
     [ValidateSet('Auto', 'Recipe', 'Pattern')]
     [string]$PatchMode = 'Auto',
+    [switch]$DisableVsrUnlock,
     [switch]$Display2Only,
     [switch]$SkipSigning,
     [switch]$AutoBootstrap,
@@ -35,6 +38,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'Common.ps1')
+
+$resolvedSku = $Sku
+if ($resolvedSku -eq 'Auto') {
+    $det = Get-DeckGpuSku
+    $resolvedSku = if ($det.Detected) { $det.Sku } else { 'Oled' }
+}
 
 $repoRoot = Get-DeckRepoRoot
 if ([string]::IsNullOrWhiteSpace($WorkDir)) {
@@ -143,16 +152,18 @@ $patchedKmdPath = Join-Path $patchedDir 'amdkmdag.sys'
 $patchReceiptPath = Join-Path $patchedDir 'patch-receipt.json'
 
 $patchArgs = @{
-    SourcePath  = $src.KmdPath
-    OutputPath  = $patchedKmdPath
-    ReceiptPath = $patchReceiptPath
-    Mode        = $PatchMode
+    SourcePath       = $src.KmdPath
+    OutputPath       = $patchedKmdPath
+    ReceiptPath      = $patchReceiptPath
+    Mode             = $PatchMode
+    Sku              = $resolvedSku
+    DisableVsrUnlock = [bool]$DisableVsrUnlock
 }
 if (-not [string]::IsNullOrWhiteSpace($RecipePath) -and (Test-Path -LiteralPath $RecipePath -PathType Leaf)) {
     $patchArgs['RecipePath'] = $RecipePath
 }
 
-Write-Host 'Patching amdkmdag.sys for Steam Deck OLED (Van Gogh / DEV_1435)...' -ForegroundColor Cyan
+Write-Host "Patching amdkmdag.sys for Steam Deck $resolvedSku (VSR Unlock=$(-not [bool]$DisableVsrUnlock))..." -ForegroundColor Cyan
 & $patcherScript @patchArgs
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $patchedKmdPath -PathType Leaf)) {
     throw "Patch-VanGoghKmd.ps1 failed (exit $LASTEXITCODE)."
@@ -168,12 +179,12 @@ if (Test-Path -LiteralPath $displayRoot) {
 $destPayloadDir = Join-Path $displayRoot $src.PayloadDirName
 $null = New-Item -ItemType Directory -Path $destPayloadDir -Force
 
-$infName = 'amddeckoled.inf'
-$catName = 'amddeckoled.cat'
+$infName = if ($resolvedSku -eq 'Lcd') { 'amddecklcd.inf' } else { 'amddeckoled.inf' }
+$catName = if ($resolvedSku -eq 'Lcd') { 'amddecklcd.cat' } else { 'amddeckoled.cat' }
 $destInfPath = Join-Path $displayRoot $infName
-$infJson = (& $infGenerator -ExtractedRoot $extractedRoot -OutputPath $destInfPath -CatalogFileName $catName) -join "`n"
+$infJson = (& $infGenerator -ExtractedRoot $extractedRoot -OutputPath $destInfPath -Sku $resolvedSku -CatalogFileName $catName) -join "`n"
 $infInfo = $infJson | ConvertFrom-Json
-Write-Host "Generated $infName ($($infInfo.Bytes) B, SHA256 $($infInfo.Sha256))" -ForegroundColor Green
+Write-Host "Generated $infName ($($infInfo.Bytes) B, Sku=$resolvedSku, SHA256 $($infInfo.Sha256))" -ForegroundColor Green
 
 # Copy patch-receipt.json into Display\ for transparency & downstream verification
 if (Test-Path -LiteralPath $patchReceiptPath -PathType Leaf) {
@@ -266,6 +277,8 @@ foreach ($f in @(Get-ChildItem -LiteralPath $destPayloadDir -File | Sort-Object 
 $manifest = [ordered]@{
     Schema = 'deck-amd-adrenalin-manifest/v1'
     BuiltAt = (Get-Date).ToUniversalTime().ToString('o')
+    Sku = $resolvedSku
+    VsrUnlockEnabled = (-not [bool]$DisableVsrUnlock)
     Signed = (-not [bool]$SkipSigning)
     SignedDisplayRoot = $displayRoot
     ExtractedRoot = $extractedRoot

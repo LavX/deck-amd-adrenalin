@@ -1,12 +1,18 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Pure PowerShell 5.1 + inline C# P/Invoke probe for AMD Display Library (atiadlxx.dll).
+    Pure PowerShell 5.1 + inline C# P/Invoke probe for AMD Display Library (atiadlxx.dll),
+    OpenCL (OpenCL.dll), Video Super Resolution (VideoUpscale), and WHQL sidecar PnP bindings.
 .DESCRIPTION
-    Zero external dependencies (no Python required). Queries live ADL2 adapter info,
-    graphics driver versions, platform type, display capabilities (FreeSync, RSR sharpening),
-    and Adrenalin feature gates (FSR 4.1 MLSR, Enhanced Sync / TurboSync, AFMF 2.1, RSR,
-    ReLive DVR, Anti-Lag, RIS, Chill, Boost, Overdrive Caps, Smart Access Memory).
+    Zero external dependencies (no Python required). Queries:
+      - Live ADL2 adapter info, graphics versions, platform type, display caps (FreeSync, RSR),
+        and Adrenalin feature gates (FSR 4.1 MLSR, Enhanced Sync / TurboSync, AFMF 2.1, RSR,
+        ReLive DVR, Anti-Lag, RIS, Chill, Boost, Overdrive Caps, Smart Access Memory, ProVSR).
+      - Live OpenCL platform & GPU device probe via OpenCL.dll (gracefully handles missing DLL
+        or CL_PLATFORM_NOT_FOUND_KHR -1001 without throwing).
+      - Active Display class registry VideoUpscale (VSR) and Vari-Bright policy snapshot.
+      - Live PnP software component binding snapshot for WHQL sidecars (SWC\AMDOCL*,
+        SWC\AMDFDANS*, SWC\AMDWIN*, SWC\AMDFENDR*, SWC\AMDXE*).
 .PARAMETER OutPath
     Optional file path to write the UTF-8 JSON report.
 .PARAMETER AsJson
@@ -29,8 +35,208 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace DeckAmdAdrenalin
+namespace DeckAmdAdrenalinV2
 {
+    public static class OpenClNative
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr LoadLibrary(string lpFileName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool FreeLibrary(IntPtr hModule);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnClGetPlatformIDs(uint numEntries, IntPtr[] platforms, out uint numPlatforms);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnClGetPlatformInfo(IntPtr platform, uint paramName, UIntPtr paramValueSize, IntPtr paramValue, out UIntPtr paramValueSizeRet);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnClGetDeviceIDs(IntPtr platform, ulong deviceType, uint numEntries, IntPtr[] devices, out uint numDevices);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnClGetDeviceInfo(IntPtr device, uint paramName, UIntPtr paramValueSize, IntPtr paramValue, out UIntPtr paramValueSizeRet);
+
+        private static T GetProc<T>(IntPtr hMod, string name) where T : class
+        {
+            IntPtr p = GetProcAddress(hMod, name);
+            if (p == IntPtr.Zero) return null;
+            return Marshal.GetDelegateForFunctionPointer(p, typeof(T)) as T;
+        }
+
+        private static string QueryString(FnClGetPlatformInfo fn, IntPtr handle, uint paramId)
+        {
+            UIntPtr needed;
+            if (fn(handle, paramId, UIntPtr.Zero, IntPtr.Zero, out needed) != 0) return string.Empty;
+            int sz = (int)needed.ToUInt64();
+            if (sz <= 0 || sz > 4096) return string.Empty;
+            IntPtr mem = Marshal.AllocHGlobal(sz);
+            try
+            {
+                if (fn(handle, paramId, new UIntPtr((uint)sz), mem, out needed) != 0) return string.Empty;
+                byte[] raw = new byte[sz];
+                Marshal.Copy(mem, raw, 0, sz);
+                int len = 0;
+                while (len < raw.Length && raw[len] != 0) len++;
+                return Encoding.UTF8.GetString(raw, 0, len).Trim();
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(mem);
+            }
+        }
+
+        private static string QueryDeviceString(FnClGetDeviceInfo fn, IntPtr handle, uint paramId)
+        {
+            UIntPtr needed;
+            if (fn(handle, paramId, UIntPtr.Zero, IntPtr.Zero, out needed) != 0) return string.Empty;
+            int sz = (int)needed.ToUInt64();
+            if (sz <= 0 || sz > 4096) return string.Empty;
+            IntPtr mem = Marshal.AllocHGlobal(sz);
+            try
+            {
+                if (fn(handle, paramId, new UIntPtr((uint)sz), mem, out needed) != 0) return string.Empty;
+                byte[] raw = new byte[sz];
+                Marshal.Copy(mem, raw, 0, sz);
+                int len = 0;
+                while (len < raw.Length && raw[len] != 0) len++;
+                return Encoding.UTF8.GetString(raw, 0, len).Trim();
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(mem);
+            }
+        }
+
+        private static uint QueryDeviceUInt32(FnClGetDeviceInfo fn, IntPtr handle, uint paramId)
+        {
+            IntPtr mem = Marshal.AllocHGlobal(4);
+            try
+            {
+                UIntPtr needed;
+                if (fn(handle, paramId, new UIntPtr(4u), mem, out needed) != 0) return 0u;
+                return (uint)Marshal.ReadInt32(mem);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(mem);
+            }
+        }
+
+        public static Dictionary<string, object> ProbeOpenCl()
+        {
+            var res = new Dictionary<string, object>();
+            res["available"] = false;
+            res["error_code"] = 0;
+            res["platform_count"] = 0;
+            res["platform_name"] = string.Empty;
+            res["platform_version"] = string.Empty;
+            res["device_name"] = string.Empty;
+            res["driver_version"] = string.Empty;
+            res["compute_units"] = 0;
+
+            string dllPath = Environment.ExpandEnvironmentVariables(@"%SystemRoot%\System32\OpenCL.dll");
+            IntPtr hMod = LoadLibrary(dllPath);
+            if (hMod == IntPtr.Zero) hMod = LoadLibrary("OpenCL.dll");
+            if (hMod == IntPtr.Zero)
+            {
+                res["error_code"] = -1;
+                res["error"] = "OpenCL.dll not found";
+                return res;
+            }
+
+            try
+            {
+                var fnGetPlatIds = GetProc<FnClGetPlatformIDs>(hMod, "clGetPlatformIDs");
+                var fnGetPlatInfo = GetProc<FnClGetPlatformInfo>(hMod, "clGetPlatformInfo");
+                var fnGetDevIds = GetProc<FnClGetDeviceIDs>(hMod, "clGetDeviceIDs");
+                var fnGetDevInfo = GetProc<FnClGetDeviceInfo>(hMod, "clGetDeviceInfo");
+                if (fnGetPlatIds == null || fnGetPlatInfo == null || fnGetDevIds == null || fnGetDevInfo == null)
+                {
+                    res["error_code"] = -2;
+                    res["error"] = "Required OpenCL exports missing";
+                    return res;
+                }
+
+                uint numPlatforms = 0u;
+                int rc = fnGetPlatIds(0u, null, out numPlatforms);
+                res["error_code"] = rc;
+                res["platform_count"] = (int)numPlatforms;
+                if (rc != 0 || numPlatforms == 0u)
+                {
+                    return res;
+                }
+
+                IntPtr[] platforms = new IntPtr[numPlatforms];
+                rc = fnGetPlatIds(numPlatforms, platforms, out numPlatforms);
+                res["error_code"] = rc;
+                if (rc != 0) return res;
+
+                // Prefer AMD platform if multiple ICDs exist
+                IntPtr selectedPlat = platforms[0];
+                string selectedPlatName = QueryString(fnGetPlatInfo, platforms[0], 0x0902u); // CL_PLATFORM_NAME
+                string selectedPlatVer = QueryString(fnGetPlatInfo, platforms[0], 0x0901u);  // CL_PLATFORM_VERSION
+                for (int i = 0; i < (int)numPlatforms; i++)
+                {
+                    string pn = QueryString(fnGetPlatInfo, platforms[i], 0x0902u);
+                    if (pn.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        selectedPlat = platforms[i];
+                        selectedPlatName = pn;
+                        selectedPlatVer = QueryString(fnGetPlatInfo, platforms[i], 0x0901u);
+                        break;
+                    }
+                }
+                res["platform_name"] = selectedPlatName;
+                res["platform_version"] = selectedPlatVer;
+
+                uint numDevs = 0u;
+                // CL_DEVICE_TYPE_GPU = 4
+                int drc = fnGetDevIds(selectedPlat, 4UL, 0u, null, out numDevs);
+                if (drc != 0 || numDevs == 0u)
+                {
+                    // Fallback CL_DEVICE_TYPE_ALL = 0xFFFFFFFF
+                    drc = fnGetDevIds(selectedPlat, 0xFFFFFFFFUL, 0u, null, out numDevs);
+                }
+                res["error_code"] = drc;
+                if (drc != 0 || numDevs == 0u)
+                {
+                    return res;
+                }
+
+                IntPtr[] devs = new IntPtr[numDevs];
+                drc = fnGetDevIds(selectedPlat, 4UL, numDevs, devs, out numDevs);
+                if (drc != 0 || numDevs == 0u)
+                {
+                    drc = fnGetDevIds(selectedPlat, 0xFFFFFFFFUL, numDevs, devs, out numDevs);
+                }
+                res["error_code"] = drc;
+                if (drc != 0 || numDevs == 0u) return res;
+
+                IntPtr dev = devs[0];
+                res["device_name"] = QueryDeviceString(fnGetDevInfo, dev, 0x102Bu);    // CL_DEVICE_NAME
+                res["driver_version"] = QueryDeviceString(fnGetDevInfo, dev, 0x102Du); // CL_DRIVER_VERSION
+                res["compute_units"] = (int)QueryDeviceUInt32(fnGetDevInfo, dev, 0x1002u); // CL_DEVICE_MAX_COMPUTE_UNITS
+                res["available"] = true;
+            }
+            catch (Exception ex)
+            {
+                res["error_code"] = -99;
+                res["error"] = ex.Message;
+            }
+            finally
+            {
+                FreeLibrary(hMod);
+            }
+
+            return res;
+        }
+    }
+
     public static class Adl2Native
     {
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -133,7 +339,6 @@ namespace DeckAmdAdrenalin
             public int iDisplayInfoValue;
         }
 
-        // Keep callback delegate rooted across native calls
         private static readonly List<IntPtr> s_allocs = new List<IntPtr>();
         private static readonly AdlMallocDelegate s_mallocCb = new AdlMallocDelegate(AdlMallocImpl);
 
@@ -326,6 +531,7 @@ namespace DeckAmdAdrenalin
             result["adapters"] = adapters;
             result["displays"] = displays;
             result["features"] = features;
+            result["opencl"] = OpenClNative.ProbeOpenCl();
 
             string dllPath = Environment.ExpandEnvironmentVariables(@"%SystemRoot%\System32\atiadlxx.dll");
             IntPtr hMod = LoadLibrary(dllPath);
@@ -487,7 +693,6 @@ namespace DeckAmdAdrenalin
                     odCapsDict["version"] = odVer;
                     features["ADL2_Overdrive_Caps"] = odCapsDict;
 
-                    // Display enumeration
                     int numDisp = 0;
                     IntPtr dispPtr = IntPtr.Zero;
                     int drc = -1;
@@ -533,7 +738,6 @@ namespace DeckAmdAdrenalin
                         }
                     }
 
-                    // Concise normalized summary (and mirror core gates in features for downstream verifiers)
                     int mlsr = ReadFirstInt(features, "ADL2_DriverMLSRSupport_Get");
                     int turbo = ReadFirstInt(features, "ADL2_TurboSyncSupport_Get");
                     int afmf = ReadFirstInt(features, "ADL2_DriverFrameGenerationSupport_Get");
@@ -563,6 +767,7 @@ namespace DeckAmdAdrenalin
                     summary["OverdriveVersion"] = odVer;
                     summary["SamRc"] = ReadRc(features, "ADL2_SmartAccessMemory_Mode_Get");
                     summary["SamMode"] = ReadFirstInt(features, "ADL2_SmartAccessMemory_Mode_Get");
+                    summary["ProVsrRc"] = ReadRc(features, "ADL2_PROVSR_Settings_Get");
                     result["summary"] = summary;
                 }
                 finally
@@ -585,11 +790,86 @@ namespace DeckAmdAdrenalin
 }
 '@
 
-if (-not ('DeckAmdAdrenalin.Adl2Native' -as [type])) {
+if (-not ('DeckAmdAdrenalinV2.Adl2Native' -as [type])) {
     Add-Type -TypeDefinition $adlCSharp -Language CSharp
 }
 
-$rawResult = [DeckAmdAdrenalin.Adl2Native]::RunProbe()
+function Get-DisplayVsrRegistrySnapshot {
+    $snap = [ordered]@{
+        DriverKey                          = $null
+        KMD_VideoUpscaleSupport            = $null
+        videoupscale_runtime_component_na  = $null
+        PP_VariBrightFeatureEnable         = $null
+        DALRULE_DISABLEVARIBRIGHTBYDEFAULT = $null
+    }
+    try {
+        $dev = Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.PNPDeviceID -like 'PCI\VEN_1002&DEV_1435*' -or $_.PNPDeviceID -like 'PCI\VEN_1002&DEV_163F*' } |
+            Select-Object -First 1
+        if (-not $dev) { return $snap }
+        $drvKey = [string](Get-PnpDeviceProperty -InstanceId ([string]$dev.PNPDeviceID) -KeyName 'DEVPKEY_Device_Driver' -ErrorAction SilentlyContinue).Data
+        if (-not $drvKey) { return $snap }
+        $snap.DriverKey = $drvKey
+        $regPath = "SYSTEM\CurrentControlSet\Control\Class\$drvKey"
+        $rk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($regPath)
+        if ($rk) {
+            try {
+                foreach ($name in @('KMD_VideoUpscaleSupport', 'videoupscale_runtime_component_na', 'PP_VariBrightFeatureEnable', 'DALRULE_DISABLEVARIBRIGHTBYDEFAULT')) {
+                    $snap[$name] = $rk.GetValue($name)
+                }
+            } finally {
+                $rk.Close()
+            }
+        }
+    } catch {
+        $snap['Error'] = $_.Exception.Message
+    }
+    return $snap
+}
+
+function Get-AmdSidecarBindings {
+    $bindings = [ordered]@{}
+    $targets = @('AMDOCL', 'AMDFDANS', 'AMDWIN', 'AMDFENDR', 'AMDXE')
+    try {
+        $swDevs = @(Get-CimInstance Win32_PnPEntity -Filter "PNPDeviceID LIKE 'SWD\\DRIVERENUM\\AMD%'" -ErrorAction SilentlyContinue)
+        foreach ($t in $targets) {
+            $match = $swDevs | Where-Object { $_.PNPDeviceID -match ("\\$t(&|$)") } | Select-Object -First 1
+            if (-not $match) {
+                $bindings[$t] = [ordered]@{
+                    Present        = $false
+                    InstanceId     = $null
+                    Status         = $null
+                    ProblemCode    = $null
+                    PublishedInf   = $null
+                    DriverVersion  = $null
+                    IsInboxGeneric = $null
+                }
+                continue
+            }
+            $inst = [string]$match.PNPDeviceID
+            $inf = [string](Get-PnpDeviceProperty -InstanceId $inst -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue).Data
+            $ver = [string](Get-PnpDeviceProperty -InstanceId $inst -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
+            $prob = (Get-PnpDeviceProperty -InstanceId $inst -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue).Data
+            $bindings[$t] = [ordered]@{
+                Present        = $true
+                InstanceId     = $inst
+                Status         = [string]$match.Status
+                ProblemCode    = if ($null -ne $prob) { [int]$prob } else { $null }
+                PublishedInf   = $inf
+                DriverVersion  = $ver
+                IsInboxGeneric = ($inf -ieq 'c_swcomponent.inf')
+            }
+        }
+    } catch {
+        $bindings['Error'] = $_.Exception.Message
+    }
+    return $bindings
+}
+
+$rawResult = [DeckAmdAdrenalinV2.Adl2Native]::RunProbe()
+$rawResult['vsr_registry'] = Get-DisplayVsrRegistrySnapshot
+$rawResult['sidecars'] = Get-AmdSidecarBindings
+
 $jsonText = ($rawResult | ConvertTo-Json -Depth 8)
 
 if ($OutPath) {

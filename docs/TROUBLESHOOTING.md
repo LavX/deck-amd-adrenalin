@@ -9,7 +9,7 @@
 **Cause:** Warm Windows reboots (`Restart`) or live PnP driver restarts do **not** cleanly reinitialize the `25.10.45.xx` Van Gogh KMD when transitioning from an older driver or during hot reloads.
 
 **Fix:**
-1. Always install with `.\Invoke-DeckAmd.ps1 install` (which stages via `DiInstallDriverW(DIIRFLAG_INSTALL_AS_SET)`).
+1. Always install with `.\Invoke-DeckAmd.ps1 install` or `.\Install-Prepatched.ps1` (which stage via `DiInstallDriverW(DIIRFLAG_INSTALL_AS_SET)`).
 2. Perform a **full cold shutdown** instead of Restart:
    ```powershell
    shutdown /s /t 0
@@ -33,15 +33,15 @@
 `deck-amd-adrenalin` deliberately never arms automatic rollback tasks or dead-man timers. You remain in complete control of recovery:
 
 ### Entering Windows Safe Mode
-1. Power on the Steam Deck and interrupt Windows boot 3 times (or hold **Shift** while clicking **Restart** -> **Troubleshoot** -> **Advanced options** -> **Startup Settings** -> **Restart**).
+1. Power on the Steam Deck and interrupt Windows boot 3 times (or hold **Shift** while clicking **Restart** → **Troubleshoot** → **Advanced options** → **Startup Settings** → **Restart**).
 2. Press **4** (or **F4**) for **Enable Safe Mode**.
-3. Open an **Administrator PowerShell 5.1** window in the `deck-amd-adrenalin` folder.
+3. Open an **Administrator PowerShell 5.1** window in the `deck-amd-adrenalin` folder (or inside `tools\` of an extracted Release ZIP).
 
 ### Rolling Back to Stock Valve Driver
 ```powershell
 .\Invoke-DeckAmd.ps1 rollback
 ```
-This auto-discovers Valve's staged WHQL driver (`u0403558.inf` / `32.0.11002.*`) in the Windows DriverStore and rebinds `PCI\VEN_1002&DEV_1435` cleanly.
+This automatically pauses any active Windows Update GPU lock, auto-discovers Valve's staged WHQL driver (`u0403558.inf` / `32.0.11002.*`) in the Windows DriverStore, and rebinds your Steam Deck GPU cleanly.
 
 If you want to roll back to a specific staged Display INF instead:
 ```powershell
@@ -52,38 +52,63 @@ Then perform a **full cold shutdown** (`shutdown /s /t 0`) and power back on.
 
 ---
 
-## 4. Blocking Windows Update from Overwriting Your Driver
+## 4. Blocking Windows Update from Overwriting Your Driver (`wu-lock` / `wu-unlock`)
 
-Windows Update may attempt to push Valve's older `32.0.11002.3007` package over your custom-signed `26.12.1` driver, causing version mismatches or breaking Adrenalin UI.
+Windows Update may silently downgrade your custom `26.12.1` driver back to Valve's older `32.0.11002.3007` package.
 
-**Recommended Fixes (choose one or both):**
+### Recommended Method: Built-In Granular `wu-lock` (Works on BOTH Windows 11 Home & Pro)
+```powershell
+# Lock Windows Update from installing drivers for your Steam Deck GPU PCI IDs only
+.\Invoke-DeckAmd.ps1 wu-lock
 
-- **Group Policy (Windows 11 Pro — cleanest):**
-  1. Run `gpedit.msc`.
-  2. Navigate to **Computer Configuration -> Administrative Templates -> Windows Components -> Windows Update -> Manage updates offered from Windows Update**.
-  3. Enable **Do not include drivers with Windows Updates**.
-- **Registry Equivalent (works on Home & Pro):**
-  ```powershell
-  New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -Force | Out-Null
-  Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' `
-      -Name 'ExcludeWUDriversInQualityUpdate' -Type DWord -Value 1
-  ```
-- **Targeted Hide (`wushowhide.diagcab`):** Use Microsoft's *Show or Hide Updates* troubleshooter to hide only the `Advanced Micro Devices, Inc. - Display` driver update while keeping other driver updates enabled.
+# Check current lock status
+.\Invoke-DeckAmd.ps1 doctor
 
----
+# Remove the lock cleanly at any time (preserves any unrelated user DenyDeviceIDs entries)
+.\Invoke-DeckAmd.ps1 wu-unlock
+```
+- Uses `HKLM\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions\DenyDeviceIDs` strictly for Steam Deck GPU PCI IDs (`DEV_1435` / `DEV_163F`), so all other Windows and driver updates continue normally.
+- `Invoke-DeckAmd.ps1 install`, `Install-Prepatched.ps1`, and `rollback` **automatically pause and re-arm** the WU GPU lock during installation so you never lock yourself out of future updates.
 
-## 5. Washed-Out Colors or Automatic Brightness Shifts on OLED
-
-**Cause:** **AMD Vari-Bright** dynamically alters panel gamma/contrast based on image content, which looks washed out on the Steam Deck OLED panel.
-
-**Fix:**
-1. Open **AMD Software: Adrenalin Edition**.
-2. Go to **Gaming -> Display**.
-3. Toggle **Vari-Bright** to **Disabled**.
+### Alternative Global Policy (Optional)
+If you also want to stop Windows Update from bundling *any* drivers in quality updates:
+```powershell
+New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -Force | Out-Null
+Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' `
+    -Name 'ExcludeWUDriversInQualityUpdate' -Type DWord -Value 1
+```
 
 ---
 
-## 6. Games Stuck at 60 FPS on the 90 Hz OLED Display
+## 5. OpenCL Missing (`CL_PLATFORM_NOT_FOUND_KHR`) or AMD AI Noise Suppression Missing
+
+**Symptom:** `clinfo` / GPU compute apps report `CL_PLATFORM_NOT_FOUND_KHR (-1001)`, or AMD Dynamic Audio Noise Suppression is unavailable in Adrenalin.
+
+**Cause:** Windows left `SWC\AMDOCL*` bound to Valve's older `32.0.11002.3007` sidecar or left `SWC\AMDFDANS*` on Microsoft's inbox `c_swcomponent.inf`.
+
+**Fix (Admin PowerShell 5.1):**
+```powershell
+.\Invoke-DeckAmd.ps1 bind-sidecars
+```
+*(Or run `.\Install-UiBundle.ps1` from the companion `ui.zip` Release bundle, which binds WHQL sidecars automatically.)*  
+Verify afterward with `.\Invoke-DeckAmd.ps1 verify` — it checks live OpenCL platform/CUs and `AMDOCL`/`AMDFDANS` sidecar versions.
+
+---
+
+## 6. CRITICAL OLED CRU Refresh-Rate Warning (`60 / 80 / 90 Hz` vs. `40 / 45 Hz`)
+
+**Warning:** **Do NOT force raw `40 Hz` or `45 Hz` timings** or import old LCD `.bin` EDID files onto the Steam Deck OLED (`VLV3003` / `ANX7530`) in CRU (Custom Resolution Utility) — the Samsung OLED timing block frequently responds with **black screens, green tinting, or gamma corruption**.
+
+**Safe Refresh-Rate Workflow on Steam Deck OLED:**
+1. Keep native **`90 Hz`** (`800×1280 @ 90.004 Hz`), or add only tested intermediate rates (**`60 Hz`** or **`80 Hz`**) in CRU using the native `90 Hz` timing block as a template (portrait `800×1280`).
+2. To get tear-free 40 FPS or 45 FPS frame pacing:
+   - Lock **40 FPS at `80 Hz`** (via Radeon Chill or RTSS), **or**
+   - Lock **45 FPS at `90 Hz`** (or pair **45 FPS Chill + AFMF 2.1** for smooth 90 Hz output!).
+3. **OLED Color Accuracy:** `v1.1.0` disables **AMD Vari-Bright** automatically via INF (`PP_VariBrightFeatureEnable=0`, `DALRULE_DISABLEVARIBRIGHTBYDEFAULT=1`). To clamp wide-gamut DCI-P3 desktop oversaturation, enable **Windows 11 Auto Color Management (ACM)** under *Settings → System → Display → Color profile*, or assign a calibrated Samsung OLED `.icc` profile via `colorcpl`.
+
+---
+
+## 7. Games Stuck at 60 FPS on the 90 Hz OLED Display
 
 **Cause:** Adrenalin's first-run wizard can leave `PROFILE_POWERSAVER` active, enabling **Radeon Chill** at `60 / 60 FPS`.
 
@@ -91,22 +116,23 @@ Windows Update may attempt to push Valve's older `32.0.11002.3007` package over 
 ```powershell
 .\Invoke-DeckAmd.ps1 ui -DisablePowerSaverCap
 ```
-Or open **AMD Software -> Gaming -> Graphics**, switch the global profile from **Power Saving** to **Default / Custom**, and disable global **Radeon Chill** (use per-game Chill profiles instead).
+Or open **AMD Software → Gaming → Graphics**, switch the global profile from **Power Saving** to **Default / Custom**, and disable global **Radeon Chill** (use per-game Chill profiles instead).
 
 ---
 
-## 7. Sleep / Resume, Audio Static & External Docking
+## 8. Sleep / Resume, OLED Audio Static, Bluetooth BSODs & Docking
 
-- **Prefer Hibernate or Shutdown over Modern Standby (S0):** Windows Modern Standby on Van Gogh APUs can cause wake hangs, TDRs, or battery drain in carrying cases. Configure the power button to **Hibernate** in *Control Panel -> Power Options*.
-- **OLED Post-Sleep Speaker Static:** If waking from sleep causes screeching audio static on the built-in speakers, open **Device Manager -> Sound, video and game controllers**, right-click the Nuvoton / AMD audio codec, select **Disable device**, then **Enable device**.
-- **OLED Bluetooth Sleep BSODs (`0x10D` / `0x9F`):** Valve's stock Qualcomm `qcbtuart.sys` Bluetooth driver has a known pool-exhaustion/power-timeout bug unrelated to the GPU driver (see community fixes in `wzpyh/steamdeck-windows-drivers`).
+- **Prefer Hibernate (S4) or Shutdown over Modern Standby (S0):** Windows sleep on Van Gogh APUs with modded drivers frequently causes wake hangs, TDRs, or battery drain in carrying cases. Configure the power button to **Hibernate** in *Control Panel → Power Options*.
+- **DO NOT Overwrite Valve's OLED Audio Drivers:** Never install generic desktop AMD ACP audio (`amdacpbus` / `amdacpafd`) over Valve's OLED 3-codec stack (`cs35l41.inf`, `NAU88L21.inf`, `amdi2scodec.inf`) — doing so breaks internal speakers. (`deck-amd-adrenalin` strictly installs `Display2` + WHQL display/compute/noise-suppression sidecars and never touches ACP audio.)
+- **OLED Post-Sleep Speaker Static:** If waking from sleep causes loud speaker static, open **Device Manager → Sound, video and game controllers**, right-click the Nuvoton / Cirrus Logic audio codec, select **Disable device**, then **Enable device**.
+- **OLED Bluetooth Sleep BSOD Advisory (`qcbtuart.sys` `1.0.0.14` — `0x10D` / `0x9F`):** Valve's stock Qualcomm QCA206x UART Bluetooth driver has a known nonpaged-pool leak (`0x10D`) and power-state timeout (`0x9F`) bug unrelated to the GPU driver. `.\Invoke-DeckAmd.ps1 doctor` checks whether unpatched `qcbtuart.sys 1.0.0.14` is installed on OLED and prints an advisory; for community binary fixes, see [`wzpyh/steamdeck-windows-drivers`](https://github.com/wzpyh/steamdeck-windows-drivers) (`bluetooth/`).
 - **External Monitors & USB-C Docks:**
   - Wake the Steam Deck **before** plugging it into a USB-C dock/hub for the most reliable display handshake.
   - If an external display blanks out or shows "Out of Range", press **`Win + Ctrl + Shift + B`** to reset the display pipeline without rebooting.
 
 ---
 
-## 8. Browser Video Stuttering / Flickering on `26.12.1`
+## 9. Browser Video Stuttering / Flickering on `26.12.1`
 
 Some Radeon RX 6000 / RDNA 2 users have reported occasional web-browser video stuttering or short frame loops under hardware acceleration on `26.12.1` (Chrome, Edge, Firefox).
 
@@ -120,7 +146,7 @@ Some Radeon RX 6000 / RDNA 2 users have reported occasional web-browser video st
 
 ---
 
-## 9. `Inf2Cat.exe` or `7z.exe` Not Found During `build`
+## 10. `Inf2Cat.exe` or `7z.exe` Not Found During `build`
 
 Run:
 ```powershell
@@ -132,8 +158,8 @@ Run:
 
 ---
 
-## 10. `Adrenalin` UI Shows Version Mismatch or Fails to Open
+## 11. `Adrenalin` UI Shows Version Mismatch or Fails to Open
 
-1. Confirm the new driver is actually active after a full cold shutdown (`.\Invoke-DeckAmd.ps1 verify` -> `DriverVersion` should be `32.0.21045.35002`).
-2. Re-run `.\Invoke-DeckAmd.ps1 ui -DisablePowerSaverCap` as Administrator.
+1. Confirm the new driver is active after a full cold shutdown (`.\Invoke-DeckAmd.ps1 verify` → `DriverVersion` should be `32.0.21045.35002`).
+2. Re-run `.\Invoke-DeckAmd.ps1 ui -FetchUi -DisablePowerSaverCap` (or `.\Install-UiBundle.ps1` from `deck-amd-adrenalin-<ver>-ui.zip`) as Administrator.
 3. Verify `RadeonSoftware.exe` starts cleanly and matches `26.12.1`.

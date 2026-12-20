@@ -45,7 +45,7 @@ concurrency:
 
 jobs:
   build-and-release:
-    name: Build & Release Steam Deck OLED Driver
+    name: Build & Release Steam Deck OLED + LCD Drivers & UI
     runs-on: windows-latest
     defaults:
       run:
@@ -95,7 +95,7 @@ jobs:
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
           Write-Host "Release $tag already exists; skipping build."
 
-      - name: Download & selectively extract official AMD Display2 payload
+      - name: Download & selectively extract official AMD Display2 + UI payload
         id: download
         if: steps.check.outputs.already_released != 'true' || inputs.force_rebuild == true
         env:
@@ -140,11 +140,13 @@ jobs:
           $sevenZip = (Get-Command '7z.exe' -ErrorAction SilentlyContinue)
           $sevenZipPath = if ($sevenZip) { $sevenZip.Source } elseif (Test-Path 'C:\Program Files\7-Zip\7z.exe') { 'C:\Program Files\7-Zip\7z.exe' } else { throw '7z.exe not found on runner.' }
 
-          Write-Host "Selectively extracting Packages\Drivers\Display2\* (excluding ccc2_install.exe)..."
+          # Extract Display2 + UI compatibility binaries (skipping ~3.2 GB RDNA 3/4 Display/ + NPU/ISP)
+          Write-Host "Selectively extracting Packages\Drivers\Display2\*, Config\InstallManifest.json, and Bin64 UI tools..."
           & $sevenZipPath x -y -aoa "-o$extractDir" $installer `
             'Packages\Drivers\Display2\*' `
             'Config\InstallManifest.json' `
-            '-x!Packages\Drivers\Display2\*\ccc2_install.exe' | Out-Null
+            'Bin64\AMDSoftwareCompatibilityTool.exe' `
+            'Bin64\ADDL_Common.dll' | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "7z.exe extraction failed with exit code $LASTEXITCODE" }
 
           # Free runner disk space immediately
@@ -160,7 +162,7 @@ jobs:
           Add-Content -Path $env:GITHUB_OUTPUT -Value "extracted_dir=$extractDir"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "display2_kmd=$kmdPath"
 
-      - name: Verify Display2 KMD patcher gate
+      - name: Verify Display2 KMD patcher gate (OLED + LCD)
         if: steps.check.outputs.already_released != 'true' || inputs.force_rebuild == true
         env:
           TARGET_VERSION: ${{ steps.check.outputs.version }}
@@ -171,25 +173,28 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           if ($env:TARGET_VERSION -eq '26.12.1') {
-            Write-Host "Running pinned 26.12.1 real-binary Recipe + Pattern equivalence gate..."
+            Write-Host "Running pinned 26.12.1 real-binary Recipe + Pattern equivalence gate (OLED + LCD)..."
             powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-PatcherUnit.ps1 `
               -ExtractedKmdPath $env:DISPLAY2_KMD
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            Write-Host "Running portable Pattern-mode verification gate for Adrenalin $env:TARGET_VERSION..."
-            $verifyDir = Join-Path $env:RUNNER_TEMP 'kmd-verify'
-            if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force }
-            New-Item -ItemType Directory -Path $verifyDir -Force | Out-Null
-            powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\src\Patch-VanGoghKmd.ps1 `
-              -SourcePath $env:DISPLAY2_KMD `
-              -OutputPath (Join-Path $verifyDir 'amdkmdag.sys') `
-              -ReceiptPath (Join-Path $verifyDir 'patch-receipt.json') `
-              -Mode Pattern
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Remove-Item -LiteralPath $verifyDir -Recurse -Force
+            Write-Host "Running portable Pattern-mode verification gate (OLED + LCD) for Adrenalin $env:TARGET_VERSION..."
+            foreach ($sku in @('Oled', 'Lcd')) {
+              $verifyDir = Join-Path $env:RUNNER_TEMP ("kmd-verify-" + $sku.ToLowerInvariant())
+              if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force }
+              New-Item -ItemType Directory -Path $verifyDir -Force | Out-Null
+              powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\src\Patch-VanGoghKmd.ps1 `
+                -SourcePath $env:DISPLAY2_KMD `
+                -OutputPath (Join-Path $verifyDir 'amdkmdag.sys') `
+                -ReceiptPath (Join-Path $verifyDir 'patch-receipt.json') `
+                -Sku $sku `
+                -Mode Pattern
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              Remove-Item -LiteralPath $verifyDir -Recurse -Force
+            }
           }
 
-      - name: Build prepatched release bundle
+      - name: Build OLED, LCD, and companion UI release bundles
         id: bundle
         if: steps.check.outputs.already_released != 'true' || inputs.force_rebuild == true
         env:
@@ -202,36 +207,57 @@ jobs:
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
 
-          $workDir = Join-Path $env:RUNNER_TEMP 'bundle-work'
-          $outDir = Join-Path $env:RUNNER_TEMP 'release-out'
-          foreach ($d in @($workDir, $outDir)) {
+          $workOled = Join-Path $env:RUNNER_TEMP 'bundle-work-oled'
+          $workLcd  = Join-Path $env:RUNNER_TEMP 'bundle-work-lcd'
+          $outOled  = Join-Path $env:RUNNER_TEMP 'release-out-oled'
+          $outLcd   = Join-Path $env:RUNNER_TEMP 'release-out-lcd'
+          $outAll   = Join-Path $env:RUNNER_TEMP 'release-out'
+
+          foreach ($d in @($workOled, $workLcd, $outOled, $outLcd, $outAll)) {
             if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }
             New-Item -ItemType Directory -Path $d -Force | Out-Null
           }
 
           $pfxFile = $null
+          $signArgs = @()
           try {
-            $bundleArgs = @(
-              '-NoProfile', '-ExecutionPolicy', 'Bypass',
-              '-File', '.\src\Build-ReleaseBundle.ps1',
-              '-ExtractedDir', $env:EXTRACTED_DIR,
-              '-Version', $env:TARGET_VERSION,
-              '-PatchMode', $env:PATCH_MODE,
-              '-WorkDir', $workDir,
-              '-OutDir', $outDir
-            )
-
             if (-not [string]::IsNullOrWhiteSpace($env:SIGNING_PFX_BASE64)) {
               Write-Host "CI signing secret detected; decoding ephemeral PFX..."
               $pfxFile = Join-Path $env:RUNNER_TEMP 'ci-signing.pfx'
               [System.IO.File]::WriteAllBytes($pfxFile, [System.Convert]::FromBase64String($env:SIGNING_PFX_BASE64.Trim()))
-              $bundleArgs += @('-PfxPath', $pfxFile, '-PfxPassword', $env:SIGNING_PFX_PASSWORD, '-AutoBootstrap')
+              $signArgs = @('-PfxPath', $pfxFile, '-PfxPassword', $env:SIGNING_PFX_PASSWORD, '-AutoBootstrap')
             } else {
-              Write-Host "No CI signing secret configured; building unsigned prepatched release bundle (per-machine local signing on install)."
-              $bundleArgs += @('-SkipSigning')
+              Write-Host "No CI signing secret configured; building unsigned prepatched release bundles (per-machine local signing on install)."
+              $signArgs = @('-SkipSigning')
             }
 
-            & powershell.exe @bundleArgs
+            Write-Host "Building Steam Deck OLED (DEV_1435) driver bundle + companion UI bundle..."
+            $oledArgs = @(
+              '-NoProfile', '-ExecutionPolicy', 'Bypass',
+              '-File', '.\src\Build-ReleaseBundle.ps1',
+              '-ExtractedDir', $env:EXTRACTED_DIR,
+              '-Version', $env:TARGET_VERSION,
+              '-Sku', 'Oled',
+              '-PatchMode', $env:PATCH_MODE,
+              '-WorkDir', $workOled,
+              '-OutDir', $outOled,
+              '-BuildUiBundle'
+            ) + $signArgs
+            & powershell.exe @oledArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            Write-Host "Building Steam Deck LCD (DEV_163F) driver bundle..."
+            $lcdArgs = @(
+              '-NoProfile', '-ExecutionPolicy', 'Bypass',
+              '-File', '.\src\Build-ReleaseBundle.ps1',
+              '-ExtractedDir', $env:EXTRACTED_DIR,
+              '-Version', $env:TARGET_VERSION,
+              '-Sku', 'Lcd',
+              '-PatchMode', $env:PATCH_MODE,
+              '-WorkDir', $workLcd,
+              '-OutDir', $outLcd
+            ) + $signArgs
+            & powershell.exe @lcdArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             if ($pfxFile -and (Test-Path -LiteralPath $pfxFile)) {
@@ -240,38 +266,123 @@ jobs:
             }
           }
 
-          $zips = @(Get-ChildItem -LiteralPath $outDir -Filter 'deck-amd-adrenalin-*.zip' -File)
-          if ($zips.Count -ne 1) {
-            throw "Expected exactly 1 release ZIP in $outDir, found $($zips.Count)."
-          }
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "out_dir=$outDir"
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "zip_path=$($zips[0].FullName)"
+          # Assemble all 3 ZIPs + receipts + manifests into unified $outAll
+          $oledZip = @(Get-ChildItem -LiteralPath $outOled -Filter 'deck-amd-adrenalin-*-oled-*.zip' -File)
+          $lcdZip  = @(Get-ChildItem -LiteralPath $outLcd  -Filter 'deck-amd-adrenalin-*-lcd-*.zip'  -File)
+          $uiZip   = @(Get-ChildItem -LiteralPath $outOled -Filter 'deck-amd-adrenalin-*-ui.zip'     -File)
+          if ($oledZip.Count -ne 1) { throw "Expected 1 OLED ZIP in $outOled, found $($oledZip.Count)." }
+          if ($lcdZip.Count  -ne 1) { throw "Expected 1 LCD ZIP in $outLcd, found $($lcdZip.Count)." }
+          if ($uiZip.Count   -ne 1) { throw "Expected 1 UI ZIP in $outOled, found $($uiZip.Count)." }
 
-      - name: Smoke-test produced Release ZIP with Install-Prepatched.ps1 -DryRun
+          $finalOledZip = Join-Path $outAll $oledZip[0].Name
+          $finalLcdZip  = Join-Path $outAll $lcdZip[0].Name
+          $finalUiZip   = Join-Path $outAll $uiZip[0].Name
+          Move-Item -LiteralPath $oledZip[0].FullName -Destination $finalOledZip
+          Move-Item -LiteralPath $lcdZip[0].FullName  -Destination $finalLcdZip
+          Move-Item -LiteralPath $uiZip[0].FullName   -Destination $finalUiZip
+
+          Copy-Item -LiteralPath (Join-Path $outOled 'patch-receipt.json')  -Destination (Join-Path $outAll 'patch-receipt.json')
+          Copy-Item -LiteralPath (Join-Path $outOled 'build-manifest.json') -Destination (Join-Path $outAll 'build-manifest.json')
+          Copy-Item -LiteralPath (Join-Path $outLcd  'patch-receipt.json')  -Destination (Join-Path $outAll 'lcd-patch-receipt.json')
+          Copy-Item -LiteralPath (Join-Path $outLcd  'build-manifest.json') -Destination (Join-Path $outAll 'lcd-build-manifest.json')
+
+          # Build combined SHA256SUMS.txt across all release assets
+          $hashTargets = @(
+            $finalOledZip,
+            $finalLcdZip,
+            $finalUiZip,
+            (Join-Path $outAll 'patch-receipt.json'),
+            (Join-Path $outAll 'build-manifest.json'),
+            (Join-Path $outAll 'lcd-patch-receipt.json'),
+            (Join-Path $outAll 'lcd-build-manifest.json')
+          )
+          $sumLines = New-Object System.Collections.Generic.List[string]
+          foreach ($ht in $hashTargets) {
+            $h = (Get-FileHash -LiteralPath $ht -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sumLines.Add("$h  $(Split-Path -Leaf $ht)") | Out-Null
+          }
+          $sumsPath = Join-Path $outAll 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText($sumsPath, (($sumLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+
+          # Build unified release-notes.md combining OLED + LCD + UI details
+          $oledNotes = Get-Content -LiteralPath (Join-Path $outOled 'release-notes.md') -Raw
+          $lcdReceipt = Get-Content -LiteralPath (Join-Path $outAll 'lcd-patch-receipt.json') -Raw | ConvertFrom-Json
+          $oledMb = [math]::Round((Get-Item -LiteralPath $finalOledZip).Length / 1MB, 1)
+          $lcdMb  = [math]::Round((Get-Item -LiteralPath $finalLcdZip).Length / 1MB, 1)
+          $uiMb   = [math]::Round((Get-Item -LiteralPath $finalUiZip).Length / 1MB, 1)
+
+          $lcdSha = if ($lcdReceipt.PSObject.Properties['output'] -and $lcdReceipt.output.PSObject.Properties['sha256']) { [string]$lcdReceipt.output.sha256 } else { 'n/a' }
+          $lcdPatchCount = if ($lcdReceipt.PSObject.Properties['diff_summary'] -and $lcdReceipt.diff_summary.PSObject.Properties['patch_site_count']) { [string]$lcdReceipt.diff_summary.patch_site_count } else { '3' }
+
+          $bt = [char]96
+          $lcdSection = @(
+            ""
+            "---"
+            ""
+            "## Release Assets ($env:TARGET_VERSION)"
+            ""
+            "| Asset | Target | Size | Notes |"
+            "|---|---|---|---|"
+            "| ${bt}$(Split-Path -Leaf $finalOledZip)${bt} | **Steam Deck OLED (${bt}DEV_1435${bt})** | $oledMb MB | 14 KMD patches (incl. AMD VSR) + Vari-Bright auto-off + 1-click ${bt}Install-Prepatched.ps1${bt} |"
+            "| ${bt}$(Split-Path -Leaf $finalLcdZip)${bt} | **Steam Deck LCD (${bt}DEV_163F${bt})** | $lcdMb MB | 3 KMD patches (AMDGCF + VCE SWIP-12 + AMD VSR; native ${bt}0x163F${bt} preserved) + Vari-Bright auto-off |"
+            "| ${bt}$(Split-Path -Leaf $finalUiZip)${bt} | **Companion Adrenalin UI + WHQL Sidecars** | $uiMb MB | Official ${bt}ccc2_install.exe${bt} + ${bt}Install-UiBundle.ps1${bt} (uncaps 90 Hz + binds OpenCL/HIP 6 & AMD AI Noise Suppression) |"
+            ""
+            "### Steam Deck LCD (${bt}DEV_163F${bt}) Patch Attestation"
+            "- **Patched KMD SHA-256 (unsigned):** ${bt}$lcdSha${bt}"
+            "- **Patches Applied:** $lcdPatchCount (${bt}lcd-patch-receipt.json${bt} / ${bt}lcd-build-manifest.json${bt})"
+            ""
+            "### Combined SHA-256 Checksums"
+            '```text'
+            ($sumLines -join "`n")
+            '```'
+          ) -join "`n"
+
+          $notesPath = Join-Path $outAll 'release-notes.md'
+          [System.IO.File]::WriteAllText($notesPath, ($oledNotes.TrimEnd() + "`n" + $lcdSection + "`n"), [System.Text.UTF8Encoding]::new($false))
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "out_dir=$outAll"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "oled_zip=$finalOledZip"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "lcd_zip=$finalLcdZip"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "ui_zip=$finalUiZip"
+
+      - name: Smoke-test OLED, LCD, and UI Release ZIPs (-DryRun)
         if: steps.check.outputs.already_released != 'true' || inputs.force_rebuild == true
         env:
-          ZIP_PATH: ${{ steps.bundle.outputs.zip_path }}
+          OLED_ZIP: ${{ steps.bundle.outputs.oled_zip }}
+          LCD_ZIP: ${{ steps.bundle.outputs.lcd_zip }}
+          UI_ZIP: ${{ steps.bundle.outputs.ui_zip }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
 
-          $smokeDir = Join-Path $env:RUNNER_TEMP 'smoke-extract'
-          if (Test-Path -LiteralPath $smokeDir) { Remove-Item -LiteralPath $smokeDir -Recurse -Force }
-          New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
-
           $sevenZip = (Get-Command '7z.exe' -ErrorAction SilentlyContinue)
           $sevenZipPath = if ($sevenZip) { $sevenZip.Source } else { 'C:\Program Files\7-Zip\7z.exe' }
-          & $sevenZipPath x -y $env:ZIP_PATH "-o$smokeDir" | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "Failed to extract release ZIP for smoke test." }
 
-          $installerScript = Join-Path $smokeDir 'Install-Prepatched.ps1'
-          if (-not (Test-Path -LiteralPath $installerScript -PathType Leaf)) {
-            throw "Install-Prepatched.ps1 missing from release ZIP root!"
+          $checks = @(
+            @{ Name = 'oled'; Zip = $env:OLED_ZIP; Script = 'Install-Prepatched.ps1' },
+            @{ Name = 'lcd';  Zip = $env:LCD_ZIP;  Script = 'Install-Prepatched.ps1' },
+            @{ Name = 'ui';   Zip = $env:UI_ZIP;   Script = 'Install-UiBundle.ps1' }
+          )
+
+          foreach ($c in $checks) {
+            $smokeDir = Join-Path $env:RUNNER_TEMP ("smoke-" + $c.Name)
+            if (Test-Path -LiteralPath $smokeDir) { Remove-Item -LiteralPath $smokeDir -Recurse -Force }
+            New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
+
+            & $sevenZipPath x -y $c.Zip "-o$smokeDir" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract $($c.Name) ZIP for smoke test." }
+
+            $entry = Join-Path $smokeDir $c.Script
+            if (-not (Test-Path -LiteralPath $entry -PathType Leaf)) {
+              throw "$($c.Script) missing from $($c.Name) ZIP root!"
+            }
+
+            Write-Host "Running -DryRun smoke test on $($c.Name) bundle ($($c.Script))..."
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File $entry -DryRun
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item -LiteralPath $smokeDir -Recurse -Force
           }
-
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installerScript -DryRun
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host "Release ZIP DryRun smoke test passed."
+          Write-Host "All 3 Release ZIP DryRun smoke tests (OLED, LCD, UI) passed."
 
       - name: Create or update GitHub Release
         if: steps.check.outputs.already_released != 'true' || inputs.force_rebuild == true
@@ -280,7 +391,9 @@ jobs:
           TARGET_VERSION: ${{ steps.check.outputs.version }}
           TARGET_TAG: ${{ steps.check.outputs.tag }}
           OUT_DIR: ${{ steps.bundle.outputs.out_dir }}
-          ZIP_PATH: ${{ steps.bundle.outputs.zip_path }}
+          OLED_ZIP: ${{ steps.bundle.outputs.oled_zip }}
+          LCD_ZIP: ${{ steps.bundle.outputs.lcd_zip }}
+          UI_ZIP: ${{ steps.bundle.outputs.ui_zip }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_DRAFT: ${{ inputs.draft }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
@@ -292,13 +405,19 @@ jobs:
 
           $tag = $env:TARGET_TAG
           $ver = $env:TARGET_VERSION
-          $title = "AMD Adrenalin $ver for Steam Deck OLED (DEV_1435)"
+          $title = "AMD Adrenalin $ver for Steam Deck OLED & LCD (Max Unlocks)"
           $notesFile = Join-Path $env:OUT_DIR 'release-notes.md'
-          $sumsFile = Join-Path $env:OUT_DIR 'SHA256SUMS.txt'
-          $patchReceipt = Join-Path $env:OUT_DIR 'patch-receipt.json'
-          $buildManifest = Join-Path $env:OUT_DIR 'build-manifest.json'
 
-          $assets = @($env:ZIP_PATH, $sumsFile, $patchReceipt, $buildManifest)
+          $assets = @(
+            $env:OLED_ZIP,
+            $env:LCD_ZIP,
+            $env:UI_ZIP,
+            (Join-Path $env:OUT_DIR 'SHA256SUMS.txt'),
+            (Join-Path $env:OUT_DIR 'patch-receipt.json'),
+            (Join-Path $env:OUT_DIR 'build-manifest.json'),
+            (Join-Path $env:OUT_DIR 'lcd-patch-receipt.json'),
+            (Join-Path $env:OUT_DIR 'lcd-build-manifest.json')
+          )
           foreach ($a in $assets) {
             if (-not (Test-Path -LiteralPath $a -PathType Leaf)) {
               throw "Expected release asset missing: $a"
@@ -355,7 +474,9 @@ jobs:
             "### GitHub Release $tag ($modeLabel)"
             ""
             "- **Adrenalin Version:** ``$ver``"
-            "- **Bundle:** ``$(Split-Path -Leaf $env:ZIP_PATH)``"
-            "- **Attached Assets:** ZIP bundle, ``SHA256SUMS.txt``, ``patch-receipt.json``, ``build-manifest.json``"
+            "- **OLED Bundle:** ``$(Split-Path -Leaf $env:OLED_ZIP)``"
+            "- **LCD Bundle:** ``$(Split-Path -Leaf $env:LCD_ZIP)``"
+            "- **UI + Sidecar Bundle:** ``$(Split-Path -Leaf $env:UI_ZIP)``"
+            "- **Attached Metadata:** ``SHA256SUMS.txt``, OLED & LCD ``patch-receipt.json`` / ``build-manifest.json``"
           ) -join "`n"
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary

@@ -5,7 +5,11 @@ Set-StrictMode -Version Latest
 
 $script:DeckOledHardwareIdExact = 'PCI\VEN_1002&DEV_1435&SUBSYS_01231002&REV_AE'
 $script:DeckOledHardwareIdShort = 'PCI\VEN_1002&DEV_1435'
+$script:DeckLcdHardwareIdExact  = 'PCI\VEN_1002&DEV_163F&SUBSYS_01231002&REV_AE'
+$script:DeckLcdHardwareIdShort  = 'PCI\VEN_1002&DEV_163F'
 $script:LocalCertSubject = 'CN=Deck AMD Adrenalin Local Test Signing'
+$script:WuRestrictionsKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions'
+$script:WuDenyIdsKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions\DenyDeviceIDs'
 
 function Get-DeckRepoRoot {
     $here = $PSScriptRoot
@@ -36,12 +40,70 @@ function Test-IsAdministrator {
     return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Get-DeckGpuSnapshot {
+function Get-DeckHardwareIdsForSku {
+    param(
+        [ValidateSet('Oled', 'Lcd', 'All')]
+        [string]$Sku = 'All'
+    )
+    switch ($Sku) {
+        'Oled' { return @($script:DeckOledHardwareIdExact, $script:DeckOledHardwareIdShort) }
+        'Lcd'  { return @($script:DeckLcdHardwareIdExact, $script:DeckLcdHardwareIdShort) }
+        'All'  {
+            return @(
+                $script:DeckOledHardwareIdExact,
+                $script:DeckOledHardwareIdShort,
+                $script:DeckLcdHardwareIdExact,
+                $script:DeckLcdHardwareIdShort
+            )
+        }
+    }
+}
+
+function Get-DeckGpuSku {
     $dev = Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.PNPDeviceID -like 'PCI\VEN_1002&DEV_1435*' } |
+        Where-Object {
+            $_.PNPDeviceID -like 'PCI\VEN_1002&DEV_1435*' -or
+            $_.PNPDeviceID -like 'PCI\VEN_1002&DEV_163F*'
+        } |
         Select-Object -First 1
-    if (-not $dev) { return $null }
+    if (-not $dev) {
+        return [ordered]@{
+            Detected = $false
+            Sku = $null
+            DeviceId = $null
+            HardwareIdExact = $null
+            HardwareIdShort = $null
+            InstanceId = $null
+            Name = $null
+        }
+    }
     $instId = [string]$dev.PNPDeviceID
+    if ($instId -like 'PCI\VEN_1002&DEV_1435*') {
+        return [ordered]@{
+            Detected = $true
+            Sku = 'Oled'
+            DeviceId = '1435'
+            HardwareIdExact = $script:DeckOledHardwareIdExact
+            HardwareIdShort = $script:DeckOledHardwareIdShort
+            InstanceId = $instId
+            Name = [string]$dev.Name
+        }
+    }
+    return [ordered]@{
+        Detected = $true
+        Sku = 'Lcd'
+        DeviceId = '163F'
+        HardwareIdExact = $script:DeckLcdHardwareIdExact
+        HardwareIdShort = $script:DeckLcdHardwareIdShort
+        InstanceId = $instId
+        Name = [string]$dev.Name
+    }
+}
+
+function Get-DeckGpuSnapshot {
+    $skuInfo = Get-DeckGpuSku
+    if (-not $skuInfo.Detected) { return $null }
+    $instId = [string]$skuInfo.InstanceId
     $infName = $null; $drvVer = $null; $svcName = $null; $probCode = $null; $drvKey = $null
     try { $infName = [string](Get-PnpDeviceProperty -InstanceId $instId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction Stop).Data } catch {}
     try { $drvVer = [string](Get-PnpDeviceProperty -InstanceId $instId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction Stop).Data } catch {}
@@ -49,9 +111,13 @@ function Get-DeckGpuSnapshot {
     try { $probCode = [int](Get-PnpDeviceProperty -InstanceId $instId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction Stop).Data } catch {}
     try { $drvKey = [string](Get-PnpDeviceProperty -InstanceId $instId -KeyName 'DEVPKEY_Device_Driver' -ErrorAction Stop).Data } catch {}
     return [ordered]@{
+        Sku = $skuInfo.Sku
+        DeviceId = $skuInfo.DeviceId
+        HardwareIdExact = $skuInfo.HardwareIdExact
+        HardwareIdShort = $skuInfo.HardwareIdShort
         InstanceId = $instId
-        Name = [string]$dev.Name
-        Status = [string]$dev.Status
+        Name = $skuInfo.Name
+        Status = $(if ($null -ne $probCode -and $probCode -eq 0) { 'OK' } else { 'Degraded' })
         ProblemCode = $probCode
         DriverInf = $infName
         DriverVersion = $drvVer
@@ -82,8 +148,113 @@ function Get-SystemPreflight {
         FreeSpaceCBytes = $freeC
         FreeSpaceCGB = [Math]::Round($freeC / 1GB, 2)
         Gpu = $gpu
-        DeckOledDetected = ($null -ne $gpu)
+        DeckSku = if ($null -ne $gpu) { $gpu.Sku } else { $null }
+        DeckGpuDetected = ($null -ne $gpu)
+        DeckOledDetected = ($null -ne $gpu -and $gpu.Sku -eq 'Oled')
     }
+}
+
+function Get-RegValueSafe {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Name
+    )
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try {
+        return Get-ItemPropertyValue -LiteralPath $Path -Name $Name -ErrorAction Stop
+    } catch {
+        return $null
+    }
+}
+
+function Get-WuDriverLockState {
+    $policyEnabled = $false
+    $retro = $false
+    $allIds = @()
+    if (Test-Path -LiteralPath $script:WuRestrictionsKey) {
+        $val = Get-RegValueSafe -Path $script:WuRestrictionsKey -Name 'DenyDeviceIDs'
+        if ($null -ne $val -and [int]$val -eq 1) { $policyEnabled = $true }
+        $rVal = Get-RegValueSafe -Path $script:WuRestrictionsKey -Name 'DenyDeviceIDsRetroactive'
+        if ($null -ne $rVal -and [int]$rVal -eq 1) { $retro = $true }
+    }
+    if (Test-Path -LiteralPath $script:WuDenyIdsKey) {
+        $props = Get-ItemProperty -LiteralPath $script:WuDenyIdsKey -ErrorAction SilentlyContinue
+        if ($null -ne $props) {
+            foreach ($p in $props.PSObject.Properties) {
+                if ($p.Name -match '^PS(Path|ParentPath|ChildName|Drive|Provider)$') { continue }
+                $v = [string]$p.Value
+                if (-not [string]::IsNullOrWhiteSpace($v)) { $allIds += $v }
+            }
+        }
+    }
+    $deckKnown = Get-DeckHardwareIdsForSku -Sku 'All'
+    $deckLocked = @($allIds | Where-Object { $deckKnown -contains $_ })
+    $otherLocked = @($allIds | Where-Object { $deckKnown -notcontains $_ })
+    return [ordered]@{
+        PolicyEnabled = $policyEnabled
+        DenyRetroactive = $retro
+        LockedIds = $allIds
+        DeckLockedIds = $deckLocked
+        OtherLockedIds = $otherLocked
+        IsDeckLocked = ($policyEnabled -and $deckLocked.Count -gt 0)
+    }
+}
+
+function Set-WuDenyIdsList {
+    param(
+        [string[]]$Ids,
+        [bool]$EnablePolicy
+    )
+    if ($EnablePolicy -and $null -ne $Ids -and $Ids.Count -gt 0) {
+        if (-not (Test-Path -LiteralPath $script:WuRestrictionsKey)) {
+            $null = New-Item -Path $script:WuRestrictionsKey -Force
+        }
+        Set-ItemProperty -LiteralPath $script:WuRestrictionsKey -Name 'DenyDeviceIDs' -Value 1 -Type DWord
+        Set-ItemProperty -LiteralPath $script:WuRestrictionsKey -Name 'DenyDeviceIDsRetroactive' -Value 0 -Type DWord
+        if (Test-Path -LiteralPath $script:WuDenyIdsKey) {
+            Remove-Item -LiteralPath $script:WuDenyIdsKey -Recurse -Force
+        }
+        $null = New-Item -Path $script:WuDenyIdsKey -Force
+        $idx = 1
+        foreach ($id in @($Ids | Select-Object -Unique)) {
+            Set-ItemProperty -LiteralPath $script:WuDenyIdsKey -Name ([string]$idx) -Value $id -Type String
+            $idx++
+        }
+    } else {
+        if (Test-Path -LiteralPath $script:WuDenyIdsKey) {
+            Remove-Item -LiteralPath $script:WuDenyIdsKey -Recurse -Force
+        }
+        if (Test-Path -LiteralPath $script:WuRestrictionsKey) {
+            Set-ItemProperty -LiteralPath $script:WuRestrictionsKey -Name 'DenyDeviceIDs' -Value 0 -Type DWord
+        }
+    }
+}
+
+function Suspend-WuDriverLock {
+    $state = Get-WuDriverLockState
+    if (-not $state.IsDeckLocked) {
+        return [ordered]@{ WasLocked = $false; RemovedIds = @() }
+    }
+    if (-not (Test-IsAdministrator)) {
+        throw 'Windows Update GPU driver lock (DenyDeviceIDs) is active and requires Administrator elevation to pause during installation.'
+    }
+    Write-Host 'Pausing Windows Update GPU driver lock (DenyDeviceIDs) for driver operation...' -ForegroundColor DarkCyan
+    $remaining = @($state.OtherLockedIds)
+    Set-WuDenyIdsList -Ids $remaining -EnablePolicy:($remaining.Count -gt 0)
+    return [ordered]@{
+        WasLocked = $true
+        RemovedIds = @($state.DeckLockedIds)
+    }
+}
+
+function Resume-WuDriverLock {
+    param([hashtable]$Token)
+    if ($null -eq $Token -or -not $Token.WasLocked -or @($Token.RemovedIds).Count -eq 0) { return }
+    if (-not (Test-IsAdministrator)) { return }
+    $state = Get-WuDriverLockState
+    $merged = @($state.OtherLockedIds) + @($Token.RemovedIds)
+    Set-WuDenyIdsList -Ids $merged -EnablePolicy $true
+    Write-Host "Re-armed Windows Update GPU driver lock ($(@($Token.RemovedIds).Count) Steam Deck PCI ID(s))." -ForegroundColor DarkCyan
 }
 
 function Find-SevenZip {
@@ -591,6 +762,50 @@ function Expand-AmdInstaller {
         if ($LASTEXITCODE -ne 0) {
             throw "7z.exe fallback extraction of Packages\Drivers\Display\* failed ($LASTEXITCODE)."
         }
+    }
+}
+
+function Expand-AmdUiOnly {
+    param(
+        [Parameter(Mandatory)][string]$InstallerPath,
+        [Parameter(Mandatory)][string]$OutDir,
+        [Parameter(Mandatory)][string]$SevenZipPath
+    )
+    Assert-FileLeaf $InstallerPath 'AMD Adrenalin installer'
+    Assert-FileLeaf $SevenZipPath '7-Zip executable'
+    if (-not (Test-Path -LiteralPath $OutDir -PathType Container)) {
+        $null = New-Item -ItemType Directory -Path $OutDir -Force
+    }
+    $selectors = @(
+        'Packages\Drivers\Display2\WT6A_INF\*\ccc2_install.exe',
+        'Bin64\AMDSoftwareCompatibilityTool.exe',
+        'Bin64\ADDL_Common.dll'
+    )
+    $argsList = @('x', '-y', '-aoa', ("-o{0}" -f $OutDir), [IO.Path]::GetFullPath($InstallerPath)) + $selectors
+    & $SevenZipPath @argsList
+    if ($LASTEXITCODE -ne 0) {
+        throw "7z.exe UI-only extraction failed with exit code $LASTEXITCODE."
+    }
+    $ccc2 = @(Get-ChildItem -LiteralPath $OutDir -Filter 'ccc2_install.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if ($ccc2.Count -eq 0) {
+        $fbArgs = @('x', '-y', '-aoa', ("-o{0}" -f $OutDir), [IO.Path]::GetFullPath($InstallerPath), 'Packages\Drivers\Display\WT6A_INF\*\ccc2_install.exe')
+        & $SevenZipPath @fbArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "7z.exe fallback UI extraction failed ($LASTEXITCODE)."
+        }
+        $ccc2 = @(Get-ChildItem -LiteralPath $OutDir -Filter 'ccc2_install.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1)
+    }
+    if ($ccc2.Count -eq 0) {
+        throw "ccc2_install.exe was not found inside $InstallerPath."
+    }
+    $compat = Join-Path $OutDir 'Bin64\AMDSoftwareCompatibilityTool.exe'
+    $addl = Join-Path $OutDir 'Bin64\ADDL_Common.dll'
+    Assert-FileLeaf $compat 'AMDSoftwareCompatibilityTool.exe'
+    Assert-FileLeaf $addl 'ADDL_Common.dll'
+    return [ordered]@{
+        Ccc2InstallerPath = $ccc2[0].FullName
+        CompatToolPath = $compat
+        AddlCommonPath = $addl
     }
 }
 

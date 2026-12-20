@@ -4,6 +4,26 @@ All notable changes to `deck-amd-adrenalin` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-20
+
+### Added ("Max Unlocks" — Steam Deck OLED & LCD)
+- **Patch #14 — AMD Video Super Resolution (`VideoUpscale` / VSR) Unlock (`src/Patch-VanGoghKmd.ps1`, `recipes/26.12.1.json`):**
+  - Unlocks consumer AMD Video Super Resolution (`0x140199F40` / file offset `0x00199A7E` in `26.12.1`, 6-byte `ja` NOP) on Steam Deck OLED (`DEV_1435`) and LCD (`DEV_163F`), enabled by default with optional `-DisableVsrUnlock` opt-out.
+- **Steam Deck LCD (`DEV_163F`) Support (`-Sku Auto|Oled|Lcd`):**
+  - Added 3-patch LCD mode (AMDGCF bypass + VCE SWIP-12 skip + Patch #14 VSR, preserving all 11 native `0x163F` sites untouched) alongside full 14-patch OLED (`DEV_1435`) mode across `Patch-VanGoghKmd.ps1`, `New-DeckOledInf.ps1`, `Build-Package.ps1`, `Build-ReleaseBundle.ps1`, and `Verify-PostBoot.ps1`.
+- **Vari-Bright Auto-Off at Driver/INF Level (`src/New-DeckOledInf.ps1`):**
+  - Sets `PP_VariBrightFeatureEnable=0` and `DALRULE_DISABLEVARIBRIGHTBYDEFAULT=1` (and removes both from `DelReg`) so OLED gamma/contrast stays accurate out of the box—even for driver-only installs.
+- **WHQL Sidecar Binder (`src/Sync-Sidecars.ps1` / `Invoke-DeckAmd.ps1 bind-sidecars`):**
+  - Fixes unbound `SWC\AMDOCL*` (previously stuck on stock Valve `32.0.11002.3007`) and `SWC\AMDFDANS*` (previously inbox `c_swcomponent.inf`) by binding the staged `26.12.1` Microsoft WHQL sidecars (`amdocl.inf`, `amdfdans.inf`, `amdwin.inf`, `amdfendr.inf`, `amdxe.inf`) and registering OpenCL via `regamdcomp.exe`—unlocking live **OpenCL**, **HIP 6 (`amdhip64_6.dll`)**, **HIP-RT**, and **AMD Dynamic Audio Noise Suppression**.
+- **Reversible Windows Update GPU Driver Blocker (`src/Set-WuDriverLock.ps1` / `wu-lock` & `wu-unlock`):**
+  - Granular `DenyDeviceIDs` policy targeting only Steam Deck GPU PCI IDs (works on both Windows 11 Home & Pro while preserving unrelated user rules); automatically paused and re-armed during `install`, `Install-Prepatched.ps1`, and `rollback`.
+- **1-Click Companion Adrenalin UI Bundle & `-FetchUi` (`Build-ReleaseBundle.ps1 -BuildUiBundle`, `Install-AdrenalinUI.ps1 -FetchUi`):**
+  - Builds `deck-amd-adrenalin-<ver>-ui.zip` (`ccc2_install.exe` + `AMDSoftwareCompatibilityTool.exe` + `ADDL_Common.dll` + `Install-UiBundle.ps1`) to upgrade Adrenalin UI, clear the 60 FPS Power Saver cap, and bind WHQL sidecars in one command.
+- **Enhanced Diagnostics & Automated 3-Bundle GitHub Releases:**
+  - `Probe-Adl2.ps1` & `Verify-PostBoot.ps1` now verify live OpenCL platform/CUs, `AMDOCL`/`AMDFDANS` sidecar binding, VSR registry state, and Vari-Bright auto-off.
+  - `doctor` auto-detects SKU (`OLED DEV_1435` vs `LCD DEV_163F`), WU lock state, sidecar binding, and checks for unpatched OLED Bluetooth `qcbtuart.sys` (`1.0.0.14`) sleep BSOD risk.
+  - `.github/workflows/release-driver.yml` now builds, smoke-tests (`-DryRun`), and attaches all 3 verified bundles (`oled-prepatched.zip`, `lcd-prepatched.zip`, `ui.zip`) with combined `SHA256SUMS.txt` and unified `release-notes.md`.
+
 ## [1.0.0] - 2026-12-20
 
 ### Added

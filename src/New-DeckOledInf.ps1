@@ -1,13 +1,13 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Generates a clean, self-contained Steam Deck OLED (Van Gogh / DEV_1435) display INF
-    from any official AMD 25.10.45.xx Display2 WT6A_INF source — with ZERO external OEM INF dependencies.
+    Generates a clean, self-contained Steam Deck OLED (DEV_1435) or LCD (DEV_163F) display INF
+    from any official AMD 25.10.45.xx Display2 WT6A_INF source - with ZERO external OEM INF dependencies.
 .DESCRIPTION
     Auto-discovers DriverVer, CatalogFile, B0xxxxx payload folder, KMD service name, ReleaseVersion,
     RadeonSoftwareVersion, and amdwin sidecar INF directly from the extracted official AMD INF.
     Injects a clean, self-contained [ati2mtag_VanGogh] + [ati2mtag_VanGogh_SoftwareDeviceSettings]
-    policy with all verified Steam Deck OLED stability fixes and feature/performance unlocks.
+    policy with all verified Steam Deck stability fixes, Vari-Bright auto-off, and feature unlocks.
 #>
 [CmdletBinding()]
 param(
@@ -17,14 +17,32 @@ param(
     [Parameter(Mandatory)]
     [string]$OutputPath,
 
-    [string]$CatalogFileName = 'amddeckoled.cat',
-    [string]$DisplayName = 'AMD Custom GPU 0932 (Steam Deck OLED)'
+    [ValidateSet('Oled', 'Lcd')]
+    [string]$Sku = 'Oled',
+
+    [string]$CatalogFileName = '',
+    [string]$DisplayName = ''
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'Common.ps1')
+
+if ([string]::IsNullOrWhiteSpace($CatalogFileName)) {
+    $CatalogFileName = if ($Sku -eq 'Lcd') { 'amddecklcd.cat' } else { 'amddeckoled.cat' }
+}
+if ([string]::IsNullOrWhiteSpace($DisplayName)) {
+    $DisplayName = if ($Sku -eq 'Lcd') {
+        'AMD Custom GPU 0405 (Steam Deck LCD)'
+    } else {
+        'AMD Custom GPU 0932 (Steam Deck OLED)'
+    }
+}
+$hwidExact = if ($Sku -eq 'Lcd') { $script:DeckLcdHardwareIdExact } else { $script:DeckOledHardwareIdExact }
+$hwidShort = if ($Sku -eq 'Lcd') { $script:DeckLcdHardwareIdShort } else { $script:DeckOledHardwareIdShort }
+$stringId  = if ($Sku -eq 'Lcd') { 'AMD163F.1' } else { 'AMD1435.1' }
+$forbidHwid = if ($Sku -eq 'Lcd') { 'PCI\VEN_1002&DEV_1435' } else { 'PCI\VEN_1002&DEV_163F' }
 
 function Replace-LiteralExactly {
     param(
@@ -63,7 +81,7 @@ foreach ($section in @(
 # 1. Replace CatalogFile with our local catalog name (keep exact official DriverVer)
 Replace-LiteralExactly ([ref]$text) ("CatalogFile=$($src.OfficialCatalogName)") ("CatalogFile=$CatalogFileName") 1
 
-# 2. Restrict the primary Windows 10/11 model section strictly to Steam Deck OLED (DEV_1435)
+# 2. Restrict the primary Windows 10/11 model section strictly to the selected Steam Deck SKU
 $modelPattern = '(?ms)^\[ATI\.Mfg\.NTamd64\.10\.0\.1\.\.19044\]\r\n.*?(?=^;\r\n; General installation section)'
 $modelMatches = [regex]::Matches($text, $modelPattern)
 if ($modelMatches.Count -ne 1) {
@@ -71,8 +89,8 @@ if ($modelMatches.Count -ne 1) {
 }
 $modelBlock = @(
     '[ATI.Mfg.NTamd64.10.0.1..19044]'
-    ('"%AMD1435.1%" = ati2mtag_VanGogh, {0}' -f $script:DeckOledHardwareIdExact)
-    ('"%AMD1435.1%" = ati2mtag_VanGogh, {0}' -f $script:DeckOledHardwareIdShort)
+    ('"%{0}%" = ati2mtag_VanGogh, {1}' -f $stringId, $hwidExact)
+    ('"%{0}%" = ati2mtag_VanGogh, {1}' -f $stringId, $hwidShort)
     ''
 ) -join "`r`n"
 $text = [regex]::Replace($text, $modelPattern, $modelBlock, 1)
@@ -82,8 +100,10 @@ $text = [regex]::Replace($text, '(?im)^\s*CopyINF\s*=\s*amduw23e\.inf\s*\r?\n', 
 $text = [regex]::Replace($text, '(?im)^\s*CopyINF\s*=\s*\.\\amdafd\\amdafd\.inf\s*\r?\n', '')
 $text = [regex]::Replace($text, '(?im)^\s*CopyINF\s*=\s*\.\\amdpcibridge\\amdpcibridgeextension\.inf\s*\r?\n', '')
 
-# 4. Ensure KMD_TurboSyncControl is NOT deleted by [ati2mtag_RemoveDeviceSettings]
+# 4. Ensure KMD_TurboSyncControl and Vari-Bright auto-off keys are NOT deleted by [ati2mtag_RemoveDeviceSettings]
 $text = [regex]::Replace($text, '(?im)^HKR,,KMD_TurboSyncControl\s*\r?\n', '')
+$text = [regex]::Replace($text, '(?im)^HKR,,PP_VariBrightFeatureEnable\s*\r?\n', '')
+$text = [regex]::Replace($text, '(?im)^HKR,,DALRULE_DISABLEVARIBRIGHTBYDEFAULT\s*\r?\n', '')
 
 # 5. Self-contained Van Gogh / Steam Deck OLED hardware policy & feature unlock section
 #    Zero external OEM INF dependency: every setting below is explicitly authored for Deck OLED.
@@ -121,9 +141,12 @@ $vanGoghPolicy = @(
     'HKR,,LazyPreload,%REG_DWORD%,1'
     'HKR,MemoryManager,EnablePromotion,%REG_DWORD%,0'
     ''
-    '; --- Performance & Feature Unlocks ---'
+    '; --- Performance, Visual Accuracy & Feature Unlocks ---'
     '; FSR 4.1 MLSR (KMD_InferenceScalingConfigAPU) and AFMF 2.1 (KMD_DirectCaptureFrameGenRatio)'
     '; are left at native 25.10.45.35+ defaults (both natively enabled for Van Gogh family 0x90).'
+    '; Vari-Bright auto-off prevents washed-out OLED gamma/contrast shifts on battery.'
+    'HKR,,PP_VariBrightFeatureEnable,%REG_DWORD%,0'
+    'HKR,,DALRULE_DISABLEVARIBRIGHTBYDEFAULT,%REG_DWORD%,1'
     'HKR,,EnableUlps,%REG_DWORD%,0'
     'HKR,,KMD_TurboSyncControl,%REG_DWORD%,2'
     'HKR,UMD,ShaderCache,%REG_BINARY%,32,00'
@@ -211,12 +234,12 @@ $installBlock = @(
 
 $legacyAnchor = '[ati2mtag_Legacy]'
 Replace-LiteralExactly ([ref]$text) $legacyAnchor ($installBlock + $legacyAnchor) 1
-Replace-LiteralExactly ([ref]$text) "[Strings]`r`n" ("[Strings]`r`nAMD1435.1 = `"$DisplayName`"`r`n") 1
+Replace-LiteralExactly ([ref]$text) "[Strings]`r`n" ("[Strings]`r`n$stringId = `"$DisplayName`"`r`n") 1
 
 $headerBanner = @(
-    '; Generated by deck-amd-adrenalin (GPL-3.0) - Steam Deck OLED (Van Gogh / DEV_1435)'
+    ("; Generated by deck-amd-adrenalin (GPL-3.0) - Steam Deck {0} (Van Gogh / {1})" -f $Sku.ToUpperInvariant(), $hwidShort)
     ("; Source: AMD Adrenalin {0} ({1} / {2})" -f $src.RadeonSoftwareVersion, $src.DriverVersion, $payloadDir)
-    '; Unlocks: FSR 4.1 MLSR (native), AFMF 2.1 (native), Enhanced Sync (TurboSync=2), ULPS=0, ShaderCache=AlwaysOn'
+    '; Unlocks: FSR 4.1 MLSR (native), AFMF 2.1 (native), AMD VSR, Enhanced Sync (TurboSync=2), Vari-Bright OFF, ULPS=0, ShaderCache=AlwaysOn'
 ) -join "`r`n"
 $text = $headerBanner + "`r`n" + $text
 
@@ -239,8 +262,8 @@ if (($copyInfSet -join '|') -ne ($expectedCopyInf -join '|')) {
 
 # Verify critical invariants
 foreach ($req in @(
-    ('"%AMD1435.1%" = ati2mtag_VanGogh, {0}' -f $script:DeckOledHardwareIdExact),
-    ('"%AMD1435.1%" = ati2mtag_VanGogh, {0}' -f $script:DeckOledHardwareIdShort),
+    ('"%{0}%" = ati2mtag_VanGogh, {1}' -f $stringId, $hwidExact),
+    ('"%{0}%" = ati2mtag_VanGogh, {1}' -f $stringId, $hwidShort),
     ("CatalogFile=$CatalogFileName"),
     ("ServiceBinary = %13%\{0}\amdkmdag.sys" -f $payloadDir),
     'HKR,,KMD_EnableTtl,%REG_DWORD%,1',
@@ -250,6 +273,8 @@ foreach ($req in @(
     'HKR,,DisableFBCSupport,%REG_DWORD%,1',
     'HKR,,EnableVCNDPG,%REG_DWORD%,1',
     'HKR,,EnableswVcnFwLoading,%REG_DWORD%,0',
+    'HKR,,PP_VariBrightFeatureEnable,%REG_DWORD%,0',
+    'HKR,,DALRULE_DISABLEVARIBRIGHTBYDEFAULT,%REG_DWORD%,1',
     'HKR,,EnableUlps,%REG_DWORD%,0',
     'HKR,,KMD_TurboSyncControl,%REG_DWORD%,2',
     'HKR,UMD,ShaderCache,%REG_BINARY%,32,00',
@@ -259,7 +284,13 @@ foreach ($req in @(
         throw "Generated INF is missing required line: $req"
     }
 }
-foreach ($forbid in @('CopyINF=amduw23e.inf', 'PCI\VEN_1002&DEV_163F', "HKR,,KMD_TurboSyncControl`r`n")) {
+foreach ($forbid in @(
+    'CopyINF=amduw23e.inf',
+    $forbidHwid,
+    "HKR,,KMD_TurboSyncControl`r`n",
+    "HKR,,PP_VariBrightFeatureEnable`r`n",
+    "HKR,,DALRULE_DISABLEVARIBRIGHTBYDEFAULT`r`n"
+)) {
     if ($text.IndexOf($forbid, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
         throw "Generated INF contains forbidden content: $forbid"
     }
@@ -273,6 +304,9 @@ if ($parent -and -not (Test-Path -LiteralPath $parent)) {
 
 [ordered]@{
     OutputPath = [IO.Path]::GetFullPath($OutputPath)
+    Sku = $Sku
+    HardwareIdExact = $hwidExact
+    HardwareIdShort = $hwidShort
     Bytes = (Get-Item -LiteralPath $OutputPath).Length
     Sha256 = Get-FileSha256 $OutputPath
     DriverDate = $src.DriverDate

@@ -26,6 +26,7 @@
 param(
     [string]$DisplayRoot,
     [string]$ReceiptPath,
+    [switch]$LockWindowsUpdate,
     [switch]$NoAutoBootstrap,
     [switch]$SignOnly,
     [switch]$DryRun,
@@ -160,6 +161,8 @@ try {
     $pre = Get-SystemPreflight
     $receipt.Preflight = $pre
 
+    $manifestSku = if ($manifest.PSObject.Properties.Name -contains 'Sku' -and -not [string]::IsNullOrWhiteSpace([string]$manifest.Sku)) { [string]$manifest.Sku } else { 'Oled' }
+
     # 3. Handle -DryRun cleanly (safe on CI runners without Deck hardware or TestSigning!)
     $catalogMemberFiles = @($infPath) + @(Get-ChildItem -LiteralPath $payloadDir -File | Select-Object -ExpandProperty FullName)
     if ($DryRun) {
@@ -171,8 +174,9 @@ try {
             $catCheck = Test-CatalogIntegrity -CatalogPath $catPath -PackageDirectory $DisplayRoot -FilePaths $catalogMemberFiles -ExpectedThumbprint ([string]$manifest.SignerThumbprint) -SignToolPath (Find-SignTool)
             $receipt.BundleIntegrity.PreSignedCatalogCheck = $catCheck
         }
-        Write-Host "DRY RUN PASS: Bundle verified ($($manifest.RadeonSoftwareVersion) / $($manifest.DriverVersion), Signed=$isSigned, $payloadCount payload files + 5 sidecars)." -ForegroundColor Green
-        if (-not $pre.DeckOledDetected) { Write-Warning 'Steam Deck OLED GPU (DEV_1435) not detected on this host (expected on CI/build machines).' }
+        Write-Host "DRY RUN PASS: Bundle verified ($($manifest.RadeonSoftwareVersion) / $($manifest.DriverVersion), Sku=$manifestSku, Signed=$isSigned, $payloadCount payload files + 5 sidecars)." -ForegroundColor Green
+        if (-not $pre.DeckGpuDetected) { Write-Warning 'Steam Deck GPU (DEV_1435 OLED / DEV_163F LCD) not detected on this host (expected on CI/build machines).' }
+        elseif ($pre.DeckSku -ine $manifestSku) { Write-Warning "Host SKU ($($pre.DeckSku)) differs from bundle SKU ($manifestSku)." }
         if (-not $pre.TestSigningOn) { Write-Warning 'Windows TESTSIGNING is OFF on this host (must be ON before actual install).' }
         if (-not $pre.SecureBootOff) { Write-Warning 'UEFI Secure Boot is not confirmed OFF on this host (must be OFF before actual install).' }
         Save-Receipt
@@ -180,7 +184,7 @@ try {
     }
 
     # 4. If bundle is unsigned, locally sign with a per-machine certificate now
-    $catName = 'amddeckoled.cat'
+    $catName = if ($manifestSku -eq 'Lcd') { 'amddecklcd.cat' } else { 'amddeckoled.cat' }
     if (-not $isSigned) {
         Write-Host 'Unsigned prepatched bundle detected — generating per-machine test-signing cert & catalog locally...' -ForegroundColor Cyan
         $toolsRoot = Join-Path $PSScriptRoot '.tools'
@@ -238,8 +242,11 @@ try {
     if (-not $pre.SecureBootOff) {
         throw "UEFI Secure Boot must be OFF (UEFISecureBootEnabled=$($pre.UEFISecureBootEnabled))."
     }
-    if (-not $pre.DeckOledDetected) {
-        throw "Steam Deck OLED GPU ($($script:DeckOledHardwareIdShort)) was not detected."
+    if (-not $pre.DeckGpuDetected) {
+        throw 'Steam Deck GPU (DEV_1435 OLED or DEV_163F LCD) was not detected.'
+    }
+    if ($pre.DeckSku -ine $manifestSku) {
+        throw "SKU mismatch: this Release bundle is for Steam Deck $manifestSku, but this host is Steam Deck $($pre.DeckSku)."
     }
     if ($null -eq $pre.Gpu.ProblemCode -or [int]$pre.Gpu.ProblemCode -ne 0) {
         throw "Display GPU is not healthy before install (ProblemCode=$($pre.Gpu.ProblemCode))."
@@ -271,25 +278,26 @@ try {
         }
     }
 
-    # 7. Stage 5 Microsoft-signed sidecars
-    foreach ($sc in $SidecarDirs) {
-        $scDir = Join-Path $DisplayRoot $sc
-        $scInf = @(Get-ChildItem -LiteralPath $scDir -Filter '*.inf' -File | Select-Object -First 1)
-        if ($scInf.Count -ne 1) { throw "Sidecar INF missing under $scDir" }
-        $scOut = @(& "$env:SystemRoot\System32\pnputil.exe" /add-driver $scInf[0].FullName 2>&1 | ForEach-Object { "$_" })
-        $scCode = $LASTEXITCODE
-        $receipt.SidecarStaging += [ordered]@{ Sidecar = $sc; Inf = $scInf[0].FullName; ExitCode = $scCode }
-        if ($scCode -ne 0 -and $scCode -ne 259) {
-            throw "Failed to stage sidecar $sc (pnputil exit $scCode): $($scOut -join ' | ')"
+    # 7-9. Pause WU GPU lock (if armed), stage 5 Microsoft-signed sidecars, and run DIIRFLAG_INSTALL_AS_SET
+    $wuToken = Suspend-WuDriverLock
+    try {
+        foreach ($sc in $SidecarDirs) {
+            $scDir = Join-Path $DisplayRoot $sc
+            $scInf = @(Get-ChildItem -LiteralPath $scDir -Filter '*.inf' -File | Select-Object -First 1)
+            if ($scInf.Count -ne 1) { throw "Sidecar INF missing under $scDir" }
+            $scOut = @(& "$env:SystemRoot\System32\pnputil.exe" /add-driver $scInf[0].FullName 2>&1 | ForEach-Object { "$_" })
+            $scCode = $LASTEXITCODE
+            $receipt.SidecarStaging += [ordered]@{ Sidecar = $sc; Inf = $scInf[0].FullName; ExitCode = $scCode }
+            if ($scCode -ne 0 -and $scCode -ne 259) {
+                throw "Failed to stage sidecar $sc (pnputil exit $scCode): $($scOut -join ' | ')"
+            }
         }
-    }
 
-    # 8. CRITICAL INVARIANT: ZERO automatic rollback / dead-man switch.
-    $receipt.AutomaticRollbackArmed = $false
+        # CRITICAL INVARIANT: ZERO automatic rollback / dead-man switch.
+        $receipt.AutomaticRollbackArmed = $false
 
-    # 9. Deferred install via DiInstallDriverW(DIIRFLAG_INSTALL_AS_SET)
-    if (-not ('DeckPrepatchedNewDev' -as [type])) {
-        $pinvoke = @'
+        if (-not ('DeckPrepatchedNewDev' -as [type])) {
+            $pinvoke = @'
 using System;
 using System.Runtime.InteropServices;
 public static class DeckPrepatchedNewDev {
@@ -297,28 +305,43 @@ public static class DeckPrepatchedNewDev {
     public static extern bool DiInstallDriverW(IntPtr hwndParent, string infPath, uint flags, out bool needReboot);
 }
 '@
-        Add-Type -TypeDefinition $pinvoke -ErrorAction Stop
+            Add-Type -TypeDefinition $pinvoke -ErrorAction Stop
+        }
+        $needReboot = $false
+        $ok = [DeckPrepatchedNewDev]::DiInstallDriverW([IntPtr]::Zero, $infPath, $InstallAsSetFlag, [ref]$needReboot)
+        $win32Err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        $receipt.DiInstallDriver = [ordered]@{
+            Success = [bool]$ok
+            NeedReboot = [bool]$needReboot
+            Win32Error = $win32Err
+            Flags = ('0x{0:X8}' -f $InstallAsSetFlag)
+        }
+        if (-not $ok) {
+            throw "DiInstallDriverW(DIIRFLAG_INSTALL_AS_SET) failed with Win32 error $win32Err."
+        }
+    } finally {
+        Resume-WuDriverLock -Token $wuToken
     }
-    $needReboot = $false
-    $ok = [DeckPrepatchedNewDev]::DiInstallDriverW([IntPtr]::Zero, $infPath, $InstallAsSetFlag, [ref]$needReboot)
-    $win32Err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-    $receipt.DiInstallDriver = [ordered]@{
-        Success = [bool]$ok
-        NeedReboot = [bool]$needReboot
-        Win32Error = $win32Err
-        Flags = ('0x{0:X8}' -f $InstallAsSetFlag)
-    }
-    if (-not $ok) {
-        throw "DiInstallDriverW(DIIRFLAG_INSTALL_AS_SET) failed with Win32 error $win32Err."
+
+    if ($LockWindowsUpdate) {
+        $wuLockScript = Join-Path $toolsDir 'Set-WuDriverLock.ps1'
+        if (-not (Test-Path -LiteralPath $wuLockScript -PathType Leaf)) {
+            $wuLockScript = Join-Path $PSScriptRoot 'Set-WuDriverLock.ps1'
+        }
+        if (Test-Path -LiteralPath $wuLockScript -PathType Leaf) {
+            $null = & $wuLockScript -Action Lock -Sku $manifestSku
+        }
     }
 
     Save-Receipt
     Write-Host ''
-    Write-Host "SUCCESS: AMD Adrenalin $($manifest.RadeonSoftwareVersion) ($($manifest.DriverVersion)) is staged for next cold boot." -ForegroundColor Green
+    Write-Host "SUCCESS: AMD Adrenalin $($manifest.RadeonSoftwareVersion) ($($manifest.DriverVersion), $manifestSku) is staged for next cold boot." -ForegroundColor Green
     Write-Host "Receipt: $ReceiptPath" -ForegroundColor Cyan
     Write-Host 'IMPORTANT: Perform a FULL COLD SHUTDOWN (power completely off, then power on manually).' -ForegroundColor Yellow
-    Write-Host '           Do NOT use warm Restart — AMD 25.10 KMDs require a cold power cycle.' -ForegroundColor Yellow
-    Write-Host '           After cold boot, run: .\tools\Verify-PostBoot.ps1 -ManifestPath .\Display\build-manifest.json' -ForegroundColor Cyan
+    Write-Host '           Do NOT use warm Restart - AMD 25.10 KMDs require a cold power cycle.' -ForegroundColor Yellow
+    Write-Host '           After cold boot, bind WHQL sidecars & verify:' -ForegroundColor Cyan
+    Write-Host '             .\tools\Sync-Sidecars.ps1' -ForegroundColor Cyan
+    Write-Host '             .\tools\Verify-PostBoot.ps1 -ManifestPath .\Display\build-manifest.json' -ForegroundColor Cyan
 
     if (-not $NoShutdownPrompt) {
         Write-Host ''

@@ -71,21 +71,23 @@ function Resolve-RollbackTargetInf {
         throw "Requested rollback target INF could not be resolved: $Requested"
     }
 
-    # Default: auto-discover stock Valve Steam Deck OLED WHQL driver (u0403558.inf / 32.0.11002.*) in DriverStore
+    # Default: auto-discover stock Valve Steam Deck WHQL driver in DriverStore matching the detected SKU
+    $skuInfo = Get-DeckGpuSku
+    $targetHwidPattern = if ($skuInfo.Detected -and $skuInfo.Sku -eq 'Lcd') { 'PCI\\VEN_1002&DEV_163F' } else { 'PCI\\VEN_1002&DEV_1435' }
     $dirs = @(
-        Get-ChildItem -LiteralPath $repoBase -Directory -Filter 'u0403558.inf_amd64_*' -ErrorAction SilentlyContinue |
+        Get-ChildItem -LiteralPath $repoBase -Directory -Filter 'u*.inf_amd64_*' -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending
     )
     foreach ($dir in $dirs) {
-        $inf = Join-Path $dir.FullName 'u0403558.inf'
-        if (Test-Path -LiteralPath $inf -PathType Leaf) {
-            $txt = [IO.File]::ReadAllText($inf, [Text.Encoding]::ASCII)
-            if ($txt -match 'PCI\\VEN_1002&DEV_1435' -and $txt -match '32\.0\.11002\.') {
-                return $inf
+        $inf = @(Get-ChildItem -LiteralPath $dir.FullName -Filter 'u*.inf' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+        if ($inf.Count -eq 1) {
+            $txt = [IO.File]::ReadAllText($inf[0].FullName, [Text.Encoding]::ASCII)
+            if ($txt -match $targetHwidPattern -and ($txt -match '32\.0\.11002\.' -or $txt -match '31\.0\.140')) {
+                return $inf[0].FullName
             }
         }
     }
-    throw 'Stock Valve OLED driver (u0403558.inf / 32.0.11002.*) not found in DriverStore. Pass -TargetInf oemXX.inf (or path to Valve u0403558.inf) explicitly.'
+    throw 'Stock Valve Steam Deck driver not found in DriverStore. Pass -TargetInf oemXX.inf (or path to Valve u*.inf) explicitly.'
 }
 
 try {
@@ -93,7 +95,7 @@ try {
     $isAdmin = Test-IsAdministrator
     if (-not $DryRun -and -not $isAdmin) { throw 'Must run elevated as Administrator.' }
 
-    $safeOpt = Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Option' -Name 'OptionValue' -ErrorAction SilentlyContinue
+    $safeOpt = Get-RegValueSafe -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Option' -Name 'OptionValue'
     $receipt.SafeMode = ($safeOpt -in @(1, 2))
 
     $resolvedInf = Resolve-RollbackTargetInf -Requested $TargetInf
@@ -102,12 +104,16 @@ try {
     $stagedPatched = @()
     if ($isAdmin) {
         $stagedPatched = @(Get-WindowsDriver -Online -All | Where-Object {
-            $_.OriginalFileName -match '(?i)[\\/]amddeckoled\.inf$' -and
+            $_.OriginalFileName -match '(?i)[\\/]amddeck(oled|lcd)\.inf$' -and
             $_.OriginalFileName -ine $resolvedInf
         })
     }
 
-    Write-Host 'Steam Deck OLED Manual Display Driver Rollback' -ForegroundColor Cyan
+    $skuInfo = Get-DeckGpuSku
+    $bindHwid = if ($skuInfo.Detected) { $skuInfo.HardwareIdExact } else { $script:DeckOledHardwareIdExact }
+
+    Write-Host 'Steam Deck Manual Display Driver Rollback' -ForegroundColor Cyan
+    Write-Host "  Detected SKU    : $(if ($skuInfo.Detected) { "$($skuInfo.Sku) ($($skuInfo.HardwareIdShort))" } else { 'Unknown (defaulting to OLED)' })"
     Write-Host "  Rollback Target : $resolvedInf"
     Write-Host "  Safe Mode       : $($receipt.SafeMode)"
     Write-Host "  Patched OEM(s)  : $(if ($stagedPatched.Count -gt 0) { ($stagedPatched.Driver -join ', ') } else { 'none staged' })"
@@ -123,21 +129,24 @@ try {
         throw 'Rollback cancelled by user.'
     }
 
-    if (-not $KeepPatchedStaged) {
-        foreach ($drv in $stagedPatched) {
-            $delOut = @(& "$env:SystemRoot\System32\pnputil.exe" /delete-driver $drv.Driver /uninstall /force 2>&1 | ForEach-Object { "$_" })
-            $receipt.RemovedPatchedOems += [ordered]@{
-                Driver = [string]$drv.Driver
-                ExitCode = $LASTEXITCODE
-                Output = ($delOut -join ' | ')
-            }
-            if ($LASTEXITCODE -ne 0) {
-                throw "Failed to remove $($drv.Driver) (pnputil exit $LASTEXITCODE): $($delOut -join ' | ')"
+    $wuToken = Suspend-WuDriverLock
+    try {
+        if (-not $KeepPatchedStaged) {
+            foreach ($drv in $stagedPatched) {
+                $delOut = @(& "$env:SystemRoot\System32\pnputil.exe" /delete-driver $drv.Driver /uninstall /force 2>&1 | ForEach-Object { "$_" })
+                $receipt.RemovedPatchedOems += [ordered]@{
+                    Driver = [string]$drv.Driver
+                    ExitCode = $LASTEXITCODE
+                    Output = ($delOut -join ' | ')
+                }
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to remove $($drv.Driver) (pnputil exit $LASTEXITCODE): $($delOut -join ' | ')"
+                }
             }
         }
-    }
 
-    $bindCode = @'
+        if (-not ('DeckRollbackBinder' -as [type])) {
+            $bindCode = @'
 using System;
 using System.Runtime.InteropServices;
 public static class DeckRollbackBinder {
@@ -145,23 +154,28 @@ public static class DeckRollbackBinder {
     public static extern bool UpdateDriverForPlugAndPlayDevicesW(IntPtr hwndParent, string hardwareId, string fullInfPath, uint installFlags, out bool rebootRequired);
 }
 '@
-    Add-Type -TypeDefinition $bindCode -ErrorAction Stop
-    $rebootReq = $false
-    $ok = [DeckRollbackBinder]::UpdateDriverForPlugAndPlayDevicesW([IntPtr]::Zero, $script:DeckOledHardwareIdExact, $resolvedInf, [uint32]0x1, [ref]$rebootReq)
-    $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-    $receipt.BindResult = [ordered]@{
-        Method = 'UpdateDriverForPlugAndPlayDevicesW(INSTALLFLAG_FORCE)'
-        Success = [bool]$ok
-        RebootRequired = [bool]$rebootReq
-        Win32Error = $err
-    }
-    if (-not $ok) {
-        $pnpOut = @(& "$env:SystemRoot\System32\pnputil.exe" /add-driver $resolvedInf /install 2>&1 | ForEach-Object { "$_" })
-        $receipt.BindResult.FallbackExitCode = $LASTEXITCODE
-        $receipt.BindResult.FallbackOutput = ($pnpOut -join ' | ')
-        if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 259 -and $LASTEXITCODE -ne 3010) {
-            throw "Both forced binding (Win32 $err) and pnputil fallback (exit $LASTEXITCODE) failed."
+            Add-Type -TypeDefinition $bindCode -ErrorAction Stop
         }
+        $rebootReq = $false
+        $ok = [DeckRollbackBinder]::UpdateDriverForPlugAndPlayDevicesW([IntPtr]::Zero, $bindHwid, $resolvedInf, [uint32]0x1, [ref]$rebootReq)
+        $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        $receipt.BindResult = [ordered]@{
+            Method = 'UpdateDriverForPlugAndPlayDevicesW(INSTALLFLAG_FORCE)'
+            HardwareId = $bindHwid
+            Success = [bool]$ok
+            RebootRequired = [bool]$rebootReq
+            Win32Error = $err
+        }
+        if (-not $ok) {
+            $pnpOut = @(& "$env:SystemRoot\System32\pnputil.exe" /add-driver $resolvedInf /install 2>&1 | ForEach-Object { "$_" })
+            $receipt.BindResult.FallbackExitCode = $LASTEXITCODE
+            $receipt.BindResult.FallbackOutput = ($pnpOut -join ' | ')
+            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 259 -and $LASTEXITCODE -ne 3010) {
+                throw "Both forced binding (Win32 $err) and pnputil fallback (exit $LASTEXITCODE) failed."
+            }
+        }
+    } finally {
+        Resume-WuDriverLock -Token $wuToken
     }
 
     $receipt.ConfiguredAfter = Get-DeckGpuSnapshot

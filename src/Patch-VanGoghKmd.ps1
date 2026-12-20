@@ -2,18 +2,27 @@
 <#
 .SYNOPSIS
     Pure PowerShell 5.1 + inline C# KMD patcher for AMD Adrenalin (25.10.45.xx branch)
-    targeting Steam Deck OLED (Sephiroth / Van Gogh, PCI\VEN_1002&DEV_1435).
+    targeting Steam Deck OLED (DEV_1435) and Steam Deck LCD (DEV_163F).
 .DESCRIPTION
     Zero external dependencies (no Python, no pip, no third-party DLLs).
-    Supports two modes:
+    Supports two Steam Deck SKUs:
+      - Oled (default) : 14 patches (AMDGCF bypass + VCE SWIP-12 skip + 11 verified
+                         0x163F -> 0x1435 Van Gogh substitutions + Patch #14 AMD Video Super
+                         Resolution unlock; 13 patches when -DisableVsrUnlock is set).
+      - Lcd            : 3 patches (AMDGCF bypass + VCE SWIP-12 skip + Patch #14 AMD Video Super
+                         Resolution unlock; 2 patches when -DisableVsrUnlock is set), preserving
+                         all native DEV_163F sites untouched.
+
+    Supports two discovery modes:
       - Recipe  : Fail-closed exact patching against a pinned JSON recipe (e.g. recipes\26.12.1.json),
                   verifying input SHA256, size, original PE CheckSum, all patch pre-condition &
                   context-guard bytes, and all skipped non-target 0x163F sites.
       - Pattern : Portable 25.10.45.xx pattern discovery that locates AMDGCF verifier, VCE SWIP-12,
-                  and every verified Van Gogh 0x163F site across .text / .rdata (0xDEADCAFE TTL rows) /
-                  .data (membership + family-0x90 ASIC caps) / PAGEKMDD while strictly skipping
-                  .rdata float 1.0f, PAGED3PR, PAGEDCIR, and non-CMP immediates. Fails fast with
-                  UNSUPPORTED BRANCH on RDNA 3/4 (26.20+) KMDs lacking Van Gogh family-0x90 TTL rows.
+                  the VideoUpscale (VSR) APU allowlist jump, and (for OLED) every verified Van Gogh
+                  0x163F site across .text / .rdata (0xDEADCAFE TTL rows) / .data (membership +
+                  family-0x90 ASIC caps) / PAGEKMDD while strictly skipping .rdata float 1.0f,
+                  PAGED3PR, PAGEDCIR, and non-CMP immediates. Fails fast with UNSUPPORTED BRANCH on
+                  RDNA 3/4 (26.20+) KMDs lacking Van Gogh family-0x90 TTL rows.
       - Auto    : Uses Recipe mode when -RecipePath is provided and matches the source SHA256;
                   otherwise runs Pattern mode automatically.
 
@@ -23,9 +32,9 @@
     and writes patch-receipt.json.
 .EXAMPLE
     .\src\Patch-VanGoghKmd.ps1 -SourcePath .\work\extracted\Packages\Drivers\Display2\WT6A_INF\B026884\amdkmdag.sys `
-        -OutputPath .\work\patched\amdkmdag.sys -RecipePath .\recipes\26.12.1.json
+        -OutputPath .\work\patched\amdkmdag.sys -RecipePath .\recipes\26.12.1.json -Sku Oled
 .EXAMPLE
-    .\src\Patch-VanGoghKmd.ps1 -SourcePath .\amdkmdag.sys -OutputPath .\amdkmdag.patched.sys -Mode Pattern -DryRun
+    .\src\Patch-VanGoghKmd.ps1 -SourcePath .\amdkmdag.sys -OutputPath .\amdkmdag.lcd.sys -Sku Lcd -Mode Pattern -DryRun
 #>
 [CmdletBinding()]
 param(
@@ -42,6 +51,11 @@ param(
     [ValidateSet('Auto', 'Recipe', 'Pattern')]
     [string]$Mode = 'Auto',
 
+    [ValidateSet('Oled', 'Lcd')]
+    [string]$Sku = 'Oled',
+
+    [switch]$DisableVsrUnlock,
+
     [switch]$DryRun
 )
 
@@ -56,7 +70,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
-namespace DeckAmdAdrenalin
+namespace DeckAmdAdrenalinV2
 {
     public sealed class PeSectionInfo
     {
@@ -109,6 +123,8 @@ namespace DeckAmdAdrenalin
     public sealed class PatchResult
     {
         public string ModeUsed;
+        public string Sku;
+        public bool VsrUnlockEnabled;
         public int SourceSize;
         public string SourceSha256;
         public uint SourceChecksum;
@@ -417,34 +433,27 @@ namespace DeckAmdAdrenalin
 
         private static bool IsTextCmpImm32(byte[] buf, int off, int secStart)
         {
-            // Reject RIP-relative LEA (48 8D 05/0D/15/1D/25/2D/35/3D) and CALL/JMP rel32 (E8/E9)
             if (off >= secStart + 3 && buf[off - 3] == 0x48 && buf[off - 2] == 0x8D && ((buf[off - 1] & 0xC7) == 0x05))
                 return false;
 
-            // 81 /7 disp32 (mod=10, reg=7, rm!=4): 81 B8..BF disp32 imm32
             if (off >= secStart + 6 && buf[off - 6] == 0x81)
             {
                 byte modrm = buf[off - 5];
                 if ((modrm & 0xF8) == 0xB8 && (modrm & 0x07) != 4)
                     return true;
             }
-            // 81 /7 SIB disp32: 81 BC sib disp32 imm32
             if (off >= secStart + 7 && buf[off - 7] == 0x81 && buf[off - 6] == 0xBC)
                 return true;
 
-            // 81 /7 disp8 (mod=01, reg=7, rm!=4): 81 78..7F disp8 imm32
             if (off >= secStart + 3 && buf[off - 3] == 0x81)
             {
                 byte modrm = buf[off - 2];
                 if ((modrm & 0xF8) == 0x78 && (modrm & 0x07) != 4)
                     return true;
             }
-            // 81 /7 SIB disp8: 81 7C sib disp8 imm32
             if (off >= secStart + 4 && buf[off - 4] == 0x81 && buf[off - 3] == 0x7C)
                 return true;
 
-            // 81 /7 reg (mod=11, reg=7): 81 F8..FF imm32
-            // or 81 /7 [reg] (mod=00, reg=7, rm!=4, rm!=5): 81 38..3F imm32
             if (off >= secStart + 2 && buf[off - 2] == 0x81)
             {
                 byte modrm = buf[off - 1];
@@ -454,7 +463,6 @@ namespace DeckAmdAdrenalin
                     return true;
             }
 
-            // 3D imm32 (cmp eax, imm32) — only when not following E8/E9/8D/0F two-byte opcode
             if (off >= secStart + 1 && buf[off - 1] == 0x3D)
             {
                 if (off >= secStart + 2 && (buf[off - 2] == 0x8D || buf[off - 2] == 0x0F))
@@ -505,10 +513,8 @@ namespace DeckAmdAdrenalin
         private static bool IsVanGoghTtlRow(byte[] buf, int off, int secStart, int secEnd)
         {
             if (off - 16 < secStart || off + 16 > secEnd) return false;
-            // Prefix: family 0x90 (u64), flag 1 (u64)
             if (ReadUInt64(buf, off - 16) != 0x90UL) return false;
             if (ReadUInt64(buf, off - 8) != 1UL) return false;
-            // Suffix: u32 0, 0xDEADCAFE, u32 0
             if (ReadUInt32(buf, off + 4) != 0u) return false;
             if (ReadUInt32(buf, off + 8) != 0xDEADCAFEu) return false;
             if (ReadUInt32(buf, off + 12) != 0u) return false;
@@ -537,6 +543,8 @@ namespace DeckAmdAdrenalin
 
         public static PatchResult ApplyRecipe(
             byte[] source,
+            string sku,
+            bool vsrUnlockEnabled,
             string expectedSourceSha256,
             int expectedSourceSize,
             uint expectedSourceChecksum,
@@ -561,7 +569,6 @@ namespace DeckAmdAdrenalin
             if (expected163fBefore > 0 && body163fBefore != expected163fBefore)
                 throw new InvalidDataException(string.Format("Unexpected PE-body 0x163F count: expected {0}, got {1}.", expected163fBefore, body163fBefore));
 
-            // Pre-validate every patch and skipped guard (fail-closed)
             var occupied = new List<int[]>();
             var validatedPatches = new List<PatchEntry>();
             for (int i = 0; i < recipePatches.Length; i++)
@@ -614,13 +621,14 @@ namespace DeckAmdAdrenalin
                 validatedSkipped.Add(s);
             }
 
-            return FinalizePatchedBinary(source, srcSha, pe, "Recipe", validatedPatches, validatedSkipped, body163fBefore, body1435Before);
+            return FinalizePatchedBinary(source, srcSha, pe, "Recipe", sku, vsrUnlockEnabled, validatedPatches, validatedSkipped, body163fBefore, body1435Before);
         }
 
-        public static PatchResult ApplyPatternAuto(byte[] source)
+        public static PatchResult ApplyPatternAuto(byte[] source, string sku, bool vsrUnlockEnabled)
         {
             string srcSha = ComputeSha256(source);
             PeHeaderInfo pe = ParsePe64(source);
+            bool isOled = string.Equals(sku, "Oled", StringComparison.OrdinalIgnoreCase);
 
             byte[] pat163f = new byte[] { 0x3F, 0x16, 0x00, 0x00 };
             byte[] pat1435 = new byte[] { 0x35, 0x14, 0x00, 0x00 };
@@ -631,7 +639,7 @@ namespace DeckAmdAdrenalin
             var skipped = new List<SkippedEntry>();
             int nextId = 1;
 
-            // 1. Scan all 0x163F occurrences across PE body first to validate branch support
+            // 1. Scan all 0x163F occurrences across PE body first to validate branch support (required for BOTH Oled and Lcd!)
             var text163f = new List<PatchEntry>();
             var ttlRows = new List<PatchEntry>();
             var membershipRows = new List<PatchEntry>();
@@ -646,8 +654,7 @@ namespace DeckAmdAdrenalin
                 PeSectionInfo sec = FindSection(pe, off, out va);
                 if (sec == null)
                 {
-                    var sk = new SkippedEntry { Offset = off, Va = 0UL, Section = "<header>", Reason = "Outside mapped PE sections" };
-                    skipped.Add(sk);
+                    skipped.Add(new SkippedEntry { Offset = off, Va = 0UL, Section = "<header>", Reason = "Outside mapped PE sections" });
                     continue;
                 }
                 int secStart = (int)sec.PointerToRawData;
@@ -776,7 +783,7 @@ namespace DeckAmdAdrenalin
                 }
             }
 
-            // Fail fast on RDNA 3/4 (26.20+) or non-Van-Gogh KMD branches
+            // Fail fast on RDNA 3/4 (26.20+) or non-Van-Gogh KMD branches (for BOTH Oled and Lcd!)
             if (ttlRows.Count == 0 || asicCapsRows.Count == 0 || membershipRows.Count == 0)
             {
                 throw new InvalidOperationException(string.Format(
@@ -790,7 +797,6 @@ namespace DeckAmdAdrenalin
                     "UNSUPPORTED BRANCH: Expected at least 2 .text 0x163F CMP predicates, found {0}.", text163f.Count));
             }
 
-            // Locate .text section bounds for AMDGCF and VCE SWIP-12
             PeSectionInfo textSec = null;
             for (int i = 0; i < pe.Sections.Count; i++)
             {
@@ -805,7 +811,7 @@ namespace DeckAmdAdrenalin
             int textStart = (int)textSec.PointerToRawData;
             int textEnd = Math.Min(pe.BodyLength, textStart + (int)textSec.SizeOfRawData);
 
-            // 2. AMDGCF internal verifier bypass (displacement-independent prologue + cookie setup)
+            // 2. AMDGCF internal verifier bypass (Oled & Lcd)
             byte[] amdgcfPrefix = ParseHex("48 89 5C 24 18 48 89 74 24 20 55 57 41 54 41 56 41 57 48 8B EC 48 83 EC 70 48 8B 05");
             byte[] amdgcfBody = ParseHex("48 33 C4 48 89 45 F0 33 C0 C7 45 E0 01 00 00 00");
             List<int> amdgcfCandidates = FindAllInRange(source, textStart, textEnd, amdgcfPrefix);
@@ -839,7 +845,7 @@ namespace DeckAmdAdrenalin
                 Purpose = "Return STATUS_SUCCESS from AMD's internal AMDGCF integrity verifier when KMD is modified/test-signed."
             });
 
-            // 3. Van Gogh VCE SWIP-12 skip
+            // 3. Van Gogh VCE SWIP-12 skip (Oled & Lcd)
             byte[] vceSig = ParseHex("48 8B 47 30 F7 40 58 00 01 00 00 74 0D BA 0C 00 00 00");
             List<int> vceHits = FindAllInRange(source, textStart, textEnd, vceSig);
             if (vceHits.Count != 1)
@@ -863,18 +869,69 @@ namespace DeckAmdAdrenalin
                 Purpose = "Defensively skip removed legacy VCE SWIP-12 registration; VCN3 SWIP-13 remains intact."
             });
 
-            // 4. Append all validated 0x163F -> 0x1435 sites in deterministic order
+            // 4. For OLED only: substitute all validated 0x163F -> 0x1435 sites; for LCD, preserve all native 0x163F sites
             List<PatchEntry>[] groups = new List<PatchEntry>[] { text163f, ttlRows, membershipRows, asicCapsRows, pageKmddRows };
-            for (int g = 0; g < groups.Length; g++)
+            if (isOled)
             {
-                for (int i = 0; i < groups[g].Count; i++)
+                for (int g = 0; g < groups.Length; g++)
                 {
-                    groups[g][i].Id = nextId++;
-                    patches.Add(groups[g][i]);
+                    for (int i = 0; i < groups[g].Count; i++)
+                    {
+                        groups[g][i].Id = nextId++;
+                        patches.Add(groups[g][i]);
+                    }
+                }
+            }
+            else
+            {
+                for (int g = 0; g < groups.Length; g++)
+                {
+                    for (int i = 0; i < groups[g].Count; i++)
+                    {
+                        PatchEntry p = groups[g][i];
+                        skipped.Add(new SkippedEntry
+                        {
+                            Offset = p.Offset,
+                            Va = p.Va,
+                            Section = p.Section,
+                            Reason = "Preserved native DEV_163F for Steam Deck LCD (" + p.Name + ")"
+                        });
+                    }
                 }
             }
 
-            return FinalizePatchedBinary(source, srcSha, pe, "Pattern", patches, skipped, body163fBefore, body1435Before);
+            // 5. Patch #14: AMD Video Super Resolution (VideoUpscale) Van Gogh APU unlock (Oled & Lcd, optional)
+            if (vsrUnlockEnabled)
+            {
+                byte[] vsrSig = ParseHex("41 8D 86 00 E7 FF FF 83 F8 01 0F 87");
+                List<int> vsrHits = FindAllInRange(source, textStart, textEnd, vsrSig);
+                if (vsrHits.Count != 1)
+                {
+                    throw new InvalidOperationException(string.Format(
+                        "VSR unlock pattern mismatch: expected exactly 1 VideoUpscale APU allowlist match in .text, found {0}. Re-run with -DisableVsrUnlock if targeting a build without this gate.",
+                        vsrHits.Count));
+                }
+                int vsrPatchOff = vsrHits[0] + 10;
+                if (vsrPatchOff + 6 > textEnd)
+                    throw new InvalidOperationException("VSR unlock match extends past .text section.");
+                byte[] vsrBefore = new byte[6];
+                Buffer.BlockCopy(source, vsrPatchOff, vsrBefore, 0, 6);
+                ulong vsrVa;
+                FindSection(pe, vsrPatchOff, out vsrVa);
+                patches.Add(new PatchEntry
+                {
+                    Id = nextId++,
+                    Name = "AMD Video Super Resolution (VideoUpscale) Van Gogh APU unlock",
+                    Section = ".text",
+                    Offset = vsrPatchOff,
+                    Va = vsrVa,
+                    Before = vsrBefore,
+                    After = ParseHex("90 90 90 90 90 90"),
+                    Purpose = "NOP the APU allowlist reject jump (ja rel32) in KMD_VideoUpscaleSupport factory so Van Gogh RDNA 2 instantiates VideoUpscale (VSR)."
+                });
+            }
+
+            return FinalizePatchedBinary(source, srcSha, pe, "Pattern", sku, vsrUnlockEnabled, patches, skipped, body163fBefore, body1435Before);
         }
 
         private static PatchResult FinalizePatchedBinary(
@@ -882,6 +939,8 @@ namespace DeckAmdAdrenalin
             string srcSha,
             PeHeaderInfo pe,
             string modeUsed,
+            string sku,
+            bool vsrUnlockEnabled,
             List<PatchEntry> patches,
             List<SkippedEntry> skipped,
             int body163fBefore,
@@ -906,7 +965,6 @@ namespace DeckAmdAdrenalin
                 }
             }
 
-            // Assert all skipped 0x163F sites remain byte-identical
             byte[] pat163f = new byte[] { 0x3F, 0x16, 0x00, 0x00 };
             byte[] pat1435 = new byte[] { 0x35, 0x14, 0x00, 0x00 };
             for (int i = 0; i < skipped.Count; i++)
@@ -918,7 +976,6 @@ namespace DeckAmdAdrenalin
                 }
             }
 
-            // Zero Security DataDirectory[4] and recompute PE CheckSum
             WriteUInt32(output, pe.SecurityDirVaOffset, 0u);
             WriteUInt32(output, pe.SecurityDirSizeOffset, 0u);
             WriteUInt32(output, pe.ChecksumFieldOffset, 0u);
@@ -926,7 +983,6 @@ namespace DeckAmdAdrenalin
             uint newChecksum = ComputePeChecksumWithCrossCheck(output, pe.ChecksumFieldOffset);
             WriteUInt32(output, pe.ChecksumFieldOffset, newChecksum);
 
-            // Re-verify checksum and Security Directory on final bytes
             uint verifyChecksum = ComputePeChecksumWithCrossCheck(output, pe.ChecksumFieldOffset);
             if (verifyChecksum != newChecksum)
                 throw new InvalidOperationException("Post-patch PE CheckSum verification failed.");
@@ -947,7 +1003,6 @@ namespace DeckAmdAdrenalin
                 }
             }
 
-            // Verify exact byte-diff across entire PE body
             int totalChanged = 0;
             for (int i = 0; i < pe.BodyLength; i++)
             {
@@ -970,6 +1025,8 @@ namespace DeckAmdAdrenalin
 
             var res = new PatchResult();
             res.ModeUsed = modeUsed;
+            res.Sku = sku;
+            res.VsrUnlockEnabled = vsrUnlockEnabled;
             res.SourceSize = source.Length;
             res.SourceSha256 = srcSha;
             res.SourceChecksum = pe.OriginalChecksum;
@@ -996,7 +1053,7 @@ namespace DeckAmdAdrenalin
 }
 '@
 
-if (-not ('DeckAmdAdrenalin.KmdPatcher' -as [type])) {
+if (-not ('DeckAmdAdrenalinV2.KmdPatcher' -as [type])) {
     Add-Type -TypeDefinition $csharpSource -Language CSharp
 }
 
@@ -1049,8 +1106,9 @@ if (-not $ReceiptPath) {
 }
 $resolvedReceipt = [IO.Path]::GetFullPath($ReceiptPath)
 
+$vsrEnabled = (-not $DisableVsrUnlock.IsPresent)
 $sourceBytes = [IO.File]::ReadAllBytes($resolvedSource)
-$sourceSha = [DeckAmdAdrenalin.KmdPatcher]::ComputeSha256($sourceBytes)
+$sourceSha = [DeckAmdAdrenalinV2.KmdPatcher]::ComputeSha256($sourceBytes)
 
 $recipe = $null
 $useRecipe = $false
@@ -1076,34 +1134,49 @@ if ($Mode -eq 'Recipe') {
 
 $result = $null
 if ($useRecipe) {
-    $patchList = [Collections.Generic.List[DeckAmdAdrenalin.PatchEntry]]::new()
+    $patchList = [Collections.Generic.List[DeckAmdAdrenalinV2.PatchEntry]]::new()
     foreach ($p in $recipe.patches) {
-        $entry = New-Object DeckAmdAdrenalin.PatchEntry
+        $appliesToSku = $true
+        if ($p.PSObject.Properties.Name -contains 'skus' -and $null -ne $p.skus) {
+            $appliesToSku = (@($p.skus) -contains $Sku)
+        } elseif ($Sku -eq 'Lcd') {
+            # Legacy recipe without explicit skus tags: only apply AMDGCF (#1) and VCE (#2) for LCD
+            $appliesToSku = ([int]$p.id -le 2)
+        }
+        if (-not $appliesToSku) { continue }
+
+        if ($p.PSObject.Properties.Name -contains 'optional_group' -and [string]$p.optional_group -eq 'vsr' -and -not $vsrEnabled) {
+            continue
+        }
+
+        $entry = New-Object DeckAmdAdrenalinV2.PatchEntry
         $entry.Id = [int]$p.id
         $entry.Name = [string]$p.name
         $entry.Section = [string]$p.section
         $entry.Offset = ConvertFrom-HexOffset ([string]$p.offset)
-        $entry.Before = [DeckAmdAdrenalin.KmdPatcher]::ParseHex([string]$p.before)
-        $entry.After = [DeckAmdAdrenalin.KmdPatcher]::ParseHex([string]$p.after)
+        $entry.Before = [DeckAmdAdrenalinV2.KmdPatcher]::ParseHex([string]$p.before)
+        $entry.After = [DeckAmdAdrenalinV2.KmdPatcher]::ParseHex([string]$p.after)
         if ($p.guard_offset -and $p.guard_bytes) {
             $entry.GuardOffset = ConvertFrom-HexOffset ([string]$p.guard_offset)
-            $entry.GuardBytes = [DeckAmdAdrenalin.KmdPatcher]::ParseHex([string]$p.guard_bytes)
+            $entry.GuardBytes = [DeckAmdAdrenalinV2.KmdPatcher]::ParseHex([string]$p.guard_bytes)
         }
         $entry.Purpose = [string]$p.purpose
         $patchList.Add($entry)
     }
 
-    $skipList = [Collections.Generic.List[DeckAmdAdrenalin.SkippedEntry]]::new()
+    $skipList = [Collections.Generic.List[DeckAmdAdrenalinV2.SkippedEntry]]::new()
     foreach ($s in $recipe.skipped_0x163f_sites) {
-        $se = New-Object DeckAmdAdrenalin.SkippedEntry
+        $se = New-Object DeckAmdAdrenalinV2.SkippedEntry
         $se.Offset = ConvertFrom-HexOffset ([string]$s.offset)
         $se.Section = [string]$s.section
         $se.Reason = [string]$s.reason
         $skipList.Add($se)
     }
 
-    $result = [DeckAmdAdrenalin.KmdPatcher]::ApplyRecipe(
+    $result = [DeckAmdAdrenalinV2.KmdPatcher]::ApplyRecipe(
         $sourceBytes,
+        $Sku,
+        $vsrEnabled,
         [string]$recipe.kmd.source_sha256,
         [int]$recipe.kmd.source_size,
         (ConvertFrom-HexUInt32 ([string]$recipe.kmd.source_pe_checksum)),
@@ -1112,11 +1185,20 @@ if ($useRecipe) {
         $skipList.ToArray()
     )
 
-    if ($recipe.kmd.expected_unsigned_sha256 -and -not [string]::Equals($result.OutputSha256, [string]$recipe.kmd.expected_unsigned_sha256, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "Recipe output SHA256 mismatch: expected $($recipe.kmd.expected_unsigned_sha256), got $($result.OutputSha256)."
+    $variantKey = ('{0}_{1}' -f $Sku.ToLowerInvariant(), $(if ($vsrEnabled) { 'vsr' } else { 'no_vsr' }))
+    $expectedSha = $null
+    if ($recipe.kmd.PSObject.Properties.Name -contains 'variants' -and $null -ne $recipe.kmd.variants) {
+        if ($recipe.kmd.variants.PSObject.Properties.Name -contains $variantKey) {
+            $expectedSha = [string]$recipe.kmd.variants.$variantKey.sha256
+        }
+    } elseif ($Sku -eq 'Oled' -and $recipe.kmd.PSObject.Properties.Name -contains 'expected_unsigned_sha256') {
+        $expectedSha = [string]$recipe.kmd.expected_unsigned_sha256
+    }
+    if ($expectedSha -and -not [string]::Equals($result.OutputSha256, $expectedSha, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Recipe output SHA256 mismatch for variant '$variantKey': expected $expectedSha, got $($result.OutputSha256)."
     }
 } else {
-    $result = [DeckAmdAdrenalin.KmdPatcher]::ApplyPatternAuto($sourceBytes)
+    $result = [DeckAmdAdrenalinV2.KmdPatcher]::ApplyPatternAuto($sourceBytes, $Sku, $vsrEnabled)
 }
 
 $fileVersion = $null
@@ -1138,8 +1220,8 @@ foreach ($p in $result.Patches) {
         offset  = ('0x{0:X8}' -f $p.Offset)
         va      = ('0x{0:X}' -f $p.Va)
         length  = $p.Before.Length
-        before  = [DeckAmdAdrenalin.KmdPatcher]::FormatHex($p.Before)
-        after   = [DeckAmdAdrenalin.KmdPatcher]::FormatHex($p.After)
+        before  = [DeckAmdAdrenalinV2.KmdPatcher]::FormatHex($p.Before)
+        after   = [DeckAmdAdrenalinV2.KmdPatcher]::FormatHex($p.After)
         purpose = $p.Purpose
     }
 }
@@ -1155,12 +1237,20 @@ foreach ($s in $result.SkippedSites) {
     }
 }
 
+$targetHwId = if ($Sku -eq 'Lcd') {
+    'PCI\VEN_1002&DEV_163F&SUBSYS_01231002&REV_AE'
+} else {
+    'PCI\VEN_1002&DEV_1435&SUBSYS_01231002&REV_AE'
+}
+
 $receipt = [ordered]@{
     schema             = 'deck-amd-adrenalin-kmd-patch-receipt/v1'
     mode_used          = $result.ModeUsed
+    sku                = $result.Sku
+    vsr_unlock_enabled = [bool]$result.VsrUnlockEnabled
     recipe_path        = if ($useRecipe) { [IO.Path]::GetFullPath($RecipePath) } else { $null }
     driver_version     = $fileVersion
-    target_hardware_id = 'PCI\VEN_1002&DEV_1435&SUBSYS_01231002&REV_AE'
+    target_hardware_id = $targetHwId
     source             = [ordered]@{
         path                         = $resolvedSource
         size                         = $result.SourceSize

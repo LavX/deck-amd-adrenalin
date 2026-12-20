@@ -88,6 +88,8 @@ $requiredFiles = @(
     'CONTRIBUTING.md',
     'SECURITY.md',
     'Invoke-DeckAmd.ps1',
+    'src/Sync-Sidecars.ps1',
+    'src/Set-WuDriverLock.ps1',
     'recipes/26.12.1.json',
     'docs/ARCHITECTURE.md',
     'docs/FEATURES.md',

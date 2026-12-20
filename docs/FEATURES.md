@@ -1,78 +1,81 @@
-# Unlocked Features & Hardware Limits (Steam Deck OLED `DEV_1435`)
+# Unlocked Features, Ecosystem Tools & Hardware Boundaries
 
-This document details every feature verified on **AMD Software: Adrenalin Edition 26.12.1** (`Display2`, branch `25.10.45.35`, Store `32.0.21045.35002`) running on Steam Deck OLED (`PCI\VEN_1002&DEV_1435`, Windows 11 25H2), alongside genuine silicon and platform boundaries so you know exactly what to expect.
-
----
-
-## Verified Working Features (`26.12.1` Live Attestation)
-
-### 1. Graphics APIs (10 / 10 Hardware Pass, Zero WARP Fallback)
-Verified across both 64-bit (`x64`) and 32-bit (`x86`) probes:
-- **Direct3D 12:** Feature Level **`12_2`** on **WDDM 3.2** (`NodeCount=1`) — up from Valve stock WDDM 2.0 / FL `12_0`.
-- **Direct3D 11:** Feature Level **`11_1`** with modern `26.12.1` DXNAVI UMDs.
-- **Direct3D 9:** Full hardware acceleration via matching `26.12.1` `atidx9loader` + `AMDXN` (no hybrid KMD/UMD ABI mismatch).
-- **Vulkan:** **API `1.4.315`** (`VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU`).
-- **OpenGL:** **OpenGL `4.6.0 Compatibility Profile`** (`26.12.1.261204`).
-
-### 2. AMD FSR 4.1 (INT8 MLSR — `MLSR_FSR4 = 1`)
-- Introduced to RDNA 2 in Adrenalin `26.10.1` and shipped in `26.12.1`, AMD's **INT8 machine-learning upscaling model** (including a lightweight APU variant via `KMD_InferenceScalingConfigAPU`) is natively unlocked on `DEV_1435` once the `26.12.1` `Display2` KMD + `amdxcffx64.dll` stack is active.
-- Works natively in DX12 / Vulkan 1.2+ titles supporting FSR 4.1 / FSR SDK 2.4+, and can also be leveraged in older FSR 2/3/DLSS/XeSS titles via community tools such as OptiScaler.
-
-### 3. AMD Fluid Motion Frames 2.1 (`AFMF = 1`)
-- Confirmed supported live via `atiadlxx.dll!ADL2_DriverFrameGenerationSupport_Get` (`AFMF = 1`).
-- Supports DirectX 11, DirectX 12, Vulkan, and OpenGL in fullscreen and borderless fullscreen modes.
-- **Recommended Steam Deck OLED Tuning (45 → 90 Hz):**
-  1. Set **AFMF 2.1 Search Mode / Performance Mode** to **Performance** (reduces frame-generation GPU/memory bandwidth overhead on Van Gogh's shared LPDDR5).
-  2. Enable **Radeon Chill** with **Min FPS = 45** and **Max FPS = 45** on games that comfortably hold 45+ FPS.
-  3. AFMF 2.1 doubles a locked 45 FPS cleanly into the OLED's **90 Hz** refresh rate with steady frame pacing and lower power draw than uncapped rendering.
-  4. Make sure you ran `.\Invoke-DeckAmd.ps1 ui -DisablePowerSaverCap` so Adrenalin's `PROFILE_POWERSAVER` does not silently cap your 90 Hz display to 60 FPS.
-
-### 4. Enhanced Sync / TurboSync (`TurboSync_EnhancedSync = 1`)
-- Stock `25.10.45.xx` gates TurboSync on `DEV_163F` (Gate C6-B). `amddeckoled.inf` sets `KMD_TurboSyncControl=2` (and removes it from `DelReg`), cleanly unlocking Enhanced Sync on `DEV_1435` without extra KMD code patches.
-
-### 5. Full Adrenalin Software Suite
-- **Radeon Super Resolution (`RSR = 1`):** Driver-level spatial upscaling for games lacking native FSR.
-- **Radeon Anti-Lag (`UMD\DXC\AllowDelag = "1"`):** Reduces CPU-to-GPU queue latency (and **Anti-Lag 2** works per-game in titles integrating the Anti-Lag 2 SDK).
-- **Radeon Image Sharpening (RIS), Radeon Chill, Radeon Boost, and AMD Record & Stream (`DVR_ReLive = 1`)** are all active.
-
-### 6. VCN3 Hardware Video Encode & Decode
-- **Decode (D3D11 DXVA):** **24** hardware decode profiles enumerated — including **H.264**, **HEVC Main / Main10**, **VP9 8-bit / 10-bit**, **AV1 8-bit / 10-bit**, MPEG-2, VC-1, and MJPEG.
-- **Encode (AMF `v1.4.37.0`):** `AMFVideoEncoderVCE_AVC` (H.264) and `AMFVideoEncoderHW_HEVC` (HEVC) both initialize cleanly (`InitDX11=0`, `NV12 1280x720`) for OBS Studio, Moonlight/Sunshine, Discord, and ReLive.
-
-### 7. Baked-In Performance & Stability Tuning (`amddeckoled.inf`)
-- `KMD_ForceScatterGather = 0`: Prevents black primary plane on `DEV_1435` (Gate C6-A).
-- `EnableUlps = 0`: Disables Ultra-Low Power State to eliminate idle micro-stutters and wake hangs.
-- `UMD\ShaderCache = 32,00`: Forces Shader Cache to **Always On** (instead of `AMD Optimized` `31,00`), cutting DX11/DX12 shader compilation stutter.
-- `PP_GfxOffControl = 1`, `EnableVCNDPG = 1`, `DisableFBCSupport = 1`, `DalDisableHDCP = 1`: Validated Van Gogh OLED power and display policies.
+This document details every feature verified live on **AMD Software: Adrenalin Edition 26.12.1** (`Display2`, branch `25.10.45.35`, Store `32.0.21045.35002`) running on Steam Deck OLED (`PCI\VEN_1002&DEV_1435`, Windows 11 25H2) and supported on Steam Deck LCD (`PCI\VEN_1002&DEV_163F`), alongside complementary Windows power-user tools and assembly-verified silicon boundaries.
 
 ---
 
-## Genuine Hardware & Platform Limits (Not Bugs)
+## 1. Live-Verified Driver Unlocks (`v1.1.0` "Max Unlocks")
 
-Understanding these architectural limits saves hours of chasing toggles that cannot physically activate on Van Gogh silicon:
+### DirectX 12 Ultimate & Vulkan 1.4 Compute / Graphics (10 / 10 API Pass)
+Verified across both 64-bit (`x64`) and 32-bit (`x86`) probes with zero WARP/software fallback:
+- **Direct3D 12 Ultimate (`FL 12_2`, WDDM 3.2):** Shader Model **`6.8`**, **Raytracing Tier `1.1`**, **Mesh Shader Tier `1`**, **Variable Rate Shading (VRS) Tier `2` (`8x8`)**, **Sampler Feedback Tier `1.0`**, Native 16-bit Shader Ops (FP16/INT16), WaveOps (`32..64`, 512 lanes), FP64/Int64/AtomicInt64, Enhanced Barriers, Barycentrics, UMA (`NodeCount=1`).
+- **Vulkan `1.4.315` (`198` device extensions):** `VK_KHR_ray_tracing_pipeline`, `VK_KHR_ray_query`, `VK_EXT_mesh_shader`, `VK_KHR_fragment_shading_rate`, `VK_KHR_shader_float16_int8`, `VK_KHR_shader_integer_dot_product`, `VK_EXT_shader_object`, `VK_KHR_maintenance7`/`8`, `VK_EXT_hdr_metadata`, Vulkan Video (H.264/H.265/AV1 decode + H.264/H.265 encode), and **`VK_KHR_cooperative_matrix`** (**11 live `16×16×16` subgroup configs**: `F16→F32`, `F16→F16`, `U8/S8→S32`).
+  - **Local AI / LLM Win:** Because `gfx1033` is omitted from Windows ROCm/ZLUDA, **`llama.cpp` compiled with `-DGGML_VULKAN=ON`** is the gold standard on Steam Deck Windows — cleanly leveraging Vulkan `1.4.315` + `VK_KHR_cooperative_matrix` with unified 16 GB `--gpu-layers` offload and zero hacks.
+- **Direct3D 11 (`FL 11_1`), Direct3D 9 (`AMDXN`), and OpenGL (`4.6.0 Compat`):** All run on mutually matched `26.12.1` UMDs.
 
-### 1. Smart Access Memory (SAM) / ReBAR Toggle in Adrenalin
-- Adrenalin's **Smart Access Memory** UI switch explicitly checks `!IsApu()` because SAM is a PCIe BAR window optimization for discrete GPUs connected over a PCIe bus.
-- Van Gogh is a unified-memory APU where CPU and GPU already share the same LPDDR5 pool.
-- **What actually matters on Steam Deck Windows:** Set **UMA Frame Buffer Size = 4 GB** in BIOS (or via Smokeless_UMAF if you also want UEFI ReBAR enabled). Avoid shrinking UMA below 4 GB on Windows 11, as Windows dynamic VRAM reporting can cause out-of-VRAM launch failures in modern games.
+### AMD FSR 4.1 (`FSR4Lite_Int8` Native + OptiScaler Guide)
+- Disassembly of `amdxcffx64.dll` (`v2.4.0.4541`) confirms **`AVffxProvider_FSR4Lite_Int8` (`FSR4L-i8`)** explicitly matches Van Gogh (`family == 0x90 && eRevId <= 0x7E`) natively (`MLSR_FSR4 = 1`).
+- **Activating in Adrenalin:** Enable **AMD FSR Upscaling ("Upgrade when supported")** globally under *Gaming → Graphics* — signed FSR 3.1+ games on **both DX12 and Vulkan** automatically upgrade to AMD's handheld-tuned compact INT8 ML upscaler (<50% parameter count of Full INT8, ~5–8% faster with minimal perceptual loss).
+- **Important:** Do **not** modify `KMD_InferenceScalingConfigAPU` (it is a magic sentinel `0x074D8B45` for `family 0x90`; any other value disables FSR 4.1!).
+- **Using OptiScaler (`v10+`) for Older Titles or Full vs. Lite INT8 Testing:** We intentionally leave `amdxcffx64.dll` untouched and AMD-signed. For games using FSR 2.x, DLSS, or XeSS—or if you want to compare `INT8 Lite` vs. Full `INT8`—drop **OptiScaler** into single-player game directories.
 
-### 2. WattMan / Overdrive / MorePowerTool (Clocks & TDP)
-- Radeon **Performance Tuning (WattMan)** and **MorePowerTool (SPPT)** target discrete Radeon dGPUs and do not control custom Ryzen handheld APUs.
-- **Recommended tools for TDP / clocks / fan control on Steam Deck Windows:**
-  - **Steam Deck Tools**
-  - **Handheld Companion**
-  - **RyzenAdj** (PPT / STT / thermal limit overrides)
+### AMD Video Super Resolution (`VideoUpscale` / VSR — Patch #14)
+- In `26.12.1`, AMD's RDNA 2 VSR controller (`0x140199F40`) already supports RDNA 2 dGPUs (`family 0x8F`) and RDNA 2 APUs (`DEV_1900`/`DEV_1901`), blocking Steam Deck Van Gogh solely at a 6-byte conditional jump (`0x00199A7E`).
+- **Patch #14** cleanly unlocks consumer **AMD Video Super Resolution** for Chrome/Edge Media Foundation video playback on both OLED (`DEV_1435`) and LCD (`DEV_163F`) (pass `-DisableVsrUnlock` to `build` if you prefer to opt out).
 
-### 3. Internal OLED Panel vs. External USB-C Monitors (VRR & HDR)
-- **Built-in Steam Deck OLED Panel (`DISPLAY\VLV3003` via `ANX7530` DP-to-MIPI bridge):**
-  - Native portrait `800x1280 @ 90 Hz` (landscape `1280x800 @ 90 Hz`).
-  - **No VRR / FreeSync** on the internal MIPI panel (physical hardware limitation on both Windows and SteamOS).
-  - **No native Windows HDR** on the internal panel (`DXDiag: HDR Support: Not Supported` — SteamOS relies on Gamescope's custom compositor path which Windows lacks).
-- **External Monitors & TVs (USB-C DP-Alt Mode / HDMI 2.1 Docks):**
-  - **FreeSync / VRR and HDR ARE supported** on compatible external displays connected through a capable USB-C dock or direct USB-C-to-DisplayPort cable.
+### OpenCL + HIP 6 + HIP-RT + AMD Dynamic Audio Noise Suppression (`bind-sidecars`)
+- Running `.\Invoke-DeckAmd.ps1 bind-sidecars` (or `Install-UiBundle.ps1`) binds the official Microsoft WHQL-signed `26.12.1` sidecars (`amdocl.inf` + `amdfdans.inf` + `amdwin.inf` + `amdfendr.inf` + `amdxe.inf`) and invokes `regamdcomp.exe`, fixing unbound `SWC\AMDOCL*` / `SWC\AMDFDANS*` devices:
+  - **OpenCL + HIP 6 (`amdhip64_6.dll`) + HIP-RT (`hiprt0200064.dll`)** for GPU compute, Blender/photo editors, and video tools.
+  - **AMD Dynamic Audio Noise Suppression** (`AMDNoiseSuppression.exe` + DirectML/ONNX `STLN_modelv2.onnx`, selectable CPU or GPU backend) inside Adrenalin's *Audio & Video* tab.
 
-### 4. RDNA 3 / RDNA 4 Exclusive Features
-The Steam Deck OLED uses **RDNA 2 (`GFX10_1`, Van Gogh / DCN 3.01 / VCN 3.0)** silicon. Features tied to newer GPU hardware blocks remain unavailable:
-- **Radeon Image Sharpening 2 (RIS 2)** and **AMD Video Upscale / ProVSR:** Require RDNA 3+ media/shader pipelines.
-- **Microsoft DirectX Compute Graph Compiler (DXCGC):** Added in `26.12.1` exclusively for RDNA 4 (RX 9000) and Ryzen AI MAX/MAX+.
-- **Hardware AV1 Encoding:** Van Gogh VCN3 supports **AV1 8/10-bit hardware decode**, and **H.264 / HEVC hardware encode** — hardware AV1 *encoding* requires VCN 4.0+ (RDNA 3/4).
+### AFMF 2.1 (`AFMF = 1`) + Recommended OLED 45 → 90 Hz Tuning
+- Confirmed active live (`ADL2_DriverFrameGenerationSupport_Get = 1`), with **`KMD_DirectCaptureFrameGenDwm = 1`** (borderless/windowed AFMF 2.1) enabled by default.
+- **Best Steam Deck OLED Setup:**
+  1. Set AFMF 2.1 to **Performance Mode** (lowers shared LPDDR5 bandwidth pressure).
+  2. Pair with per-game **Radeon Chill** (`Min = 45`, `Max = 45`) on titles holding 45+ FPS to double cleanly into the OLED's **90 Hz** refresh rate.
+  3. Ensure you ran `.\Invoke-DeckAmd.ps1 ui -DisablePowerSaverCap` (or `Install-UiBundle.ps1`) so Adrenalin's default `PROFILE_POWERSAVER` does not cap your 90 Hz screen to 60 FPS.
+
+### Enhanced Sync, Adrenalin Suite, VCN3 Video, & Vari-Bright Auto-Off
+- **Enhanced Sync (`TurboSync = 1`):** Unlocked via `KMD_TurboSyncControl = 2` (bypassing Gate C6-B).
+- **Adrenalin Suite:** Full **RSR (`RSR = 1`)**, **Anti-Lag** (`UMD\DXC\AllowDelag = "1"`; plus **Anti-Lag 2** in supported SDK titles), **RIS**, **Chill**, **Boost**, and **ReLive (`DVR_ReLive = 1`)**.
+- **VCN3 Media Engine:** **24** D3D11 DXVA decode profiles (H.264, HEVC 8/10-bit, VP9 8/10-bit, **AV1 8/10-bit**, MPEG-2, VC-1, MJPEG) and **AMF `v1.4.37.0`** hardware H.264 (`AMFVideoEncoderVCE_AVC`) & HEVC (`AMFVideoEncoderHW_HEVC`) encoding.
+- **Baked-In INF Stability & Color Policy:** `PP_VariBrightFeatureEnable = 0` + `DALRULE_DISABLEVARIBRIGHTBYDEFAULT = 1` (accurate OLED gamma out of the box), `KMD_ForceScatterGather = 0`, `EnableUlps = 0`, `UMD\ShaderCache = 32,00` (Always On), `PP_GfxOffControl = 1`, `EnableVCNDPG = 1`, `DisableFBCSupport = 1`, `DalDisableHDCP = 1`.
+
+---
+
+## 2. High-Value Complementary Windows Ecosystem Tools
+
+### Windows 11 Auto Color Management (ACM) on Wide-Gamut OLED (`VLV3003`)
+- Live EDID inspection confirms `VLV3003`'s primaries (`R 0.6797/0.3193`, `G 0.2373/0.7227`, `B 0.1377/0.0498`) exceed full **DCI-P3**, and Windows 11 natively reports `advancedColorSupported = True`.
+- Under **Settings → System → Display → Color profile**:
+  - Toggle **"Automatically manage color for apps" (ACM) ON** to clamp desktop apps and browsers to accurate sRGB (fixing neon SDR oversaturation).
+  - Toggle **ACM OFF** if you prefer raw unmanaged wide-gamut OLED pop in SDR games (or install a calibrated Samsung OLED `.icc` via `colorcpl`).
+
+### DXVK-GPLAsync & Special K (Single-Player DX9 / DX11 Boost)
+- **DXVK-GPLAsync:** Translates older DX9/DX11 titles onto our modern **Vulkan `1.4.315`** driver with asynchronous Graphics Pipeline Library compilation (`dxvk.enableAsync = true`, `dxvk.gplAsyncCache = true`), frequently eliminating shader stutter and improving 1% lows on RDNA 2.
+- **Special K:** Provides elite frame pacing, latent sync, and 16-bit scRGB **HDR Retrofitting** for SDR games when docked to an external HDR monitor/TV.
+- *(Single-player only — never inject DXVK or Special K into anti-cheat titles.)*
+
+### Complementary BIOS / SMU Tuning (`Smokeless_UMAF` / `SREP` / `RyzenAdj`)
+- **TDP / Clocks / Fan Control in Windows:** Use **Steam Deck Tools**, **Handheld Companion**, or **RyzenAdj** (direct SMU mailbox control).
+- **BIOS Undervolt & Overclock (Steam Deck OLED `Galileo`, BIOS `F7G0112`):**
+  - Community-verified sweet spot via `Smokeless_UMAF` / `SREP` / `jupiter-bios-unlock` (always back up your BIOS first!): **CPU/GPU/SoC Undervolt `-20` to `-50 mV`**, **TDP `18–20W`**, **GPU Clock `1800 MHz`** (up to `2000 MHz` silicon-lottery; keep APU `<85°C`), and **4 GB UMA VRAM**.
+  - **Caution on LPDDR5 Overclocking (`6400 → 6800–7200 MT/s`):** Carries high risk of failed memory training requiring a physical battery disconnect / CMOS reset to recover.
+
+---
+
+## 3. Assembly-Verified Hardware & Platform Boundaries (Not Unlockable)
+
+Every item below was verified via disassembly of `26.12.1` binaries and live `VLV3003` EDID/hardware probes — these are genuine silicon/firmware walls rather than missing driver tweaks:
+
+| Feature | Why It Cannot Be Unlocked on Van Gogh (RDNA 2) | Practical Alternative |
+|---|---|---|
+| **HAGS (Hardware Scheduling)** | `amdkmdag.sys` MES init requires GFX IP `>= 0x0B0000` (RDNA 3+); Van Gogh (`GFX 10.3.3`) uses F32 CP and has **no MES silicon/FW**. | Keep `HwSchMode` unset/OFF (avoids RDNA 2 + AFMF stutter). |
+| **Adrenalin WattMan / Overdrive8** | `PhwVanGogh_HwMgrInit` & `smu_11_5_0` wire zero OD8 callbacks; Valve's SMU 11.5 FW lacks desktop OD8 tables. | **RyzenAdj**, **Steam Deck Tools**, **Handheld Companion**, `Smokeless_UMAF`. |
+| **FSR Redstone ML Frame Gen / Ray Regen / NRC** | `AVffxProvider_MLFrameGeneration` requires `family 0x98` (RDNA 4) FP8/WMMA; zero INT8 MLFI shaders exist; MLD/NRC are absent in `26.12.1`. | **AFMF 2.1** (native), in-game **FSR 3.1 FG**, or **Lossless Scaling**. |
+| **RIS 2 & AFMF 3 (`afmf3dev`)** | Zero RIS 2 or AFMF 3 code exists in `Display2` `amdkmdag.sys` or `RadeonSoftware.exe` (RDNA 4 exclusive). | Standard **RIS** + **AFMF 2.1** (both live and verified). |
+| **Frankenstein `26.20` UMDs** | AMD stripped `gfx1033` / Van Gogh from `26.20` `amdxn64` & `amdxx64` UMDs. | Stay on active `Display2` (`25.10.45.xx`) branch. |
+| **Internal OLED 1000-nit HDR & VRR** | `VLV3003` EDID declares `8-bit`, `EOTF=0x01` (SDR only, `496 nits`), fixed refresh, and `ANX7530` MIPI-DSI bridge lacks Windows HDR DCS commands. | **External USB-C DP-Alt / HDMI 2.1 monitor or TV** supports full **FreeSync/VRR & HDR**; use Windows 11 **ACM** on internal OLED. |
+| **SAM / ReBAR Toggle & SmartAccess Video** | SAM UI checks `!IsApu()`; SAV requires dual-VCN (Ryzen iGPU + Radeon dGPU). | Set **4 GB UMA Frame Buffer** in BIOS. |
+| **Hardware AV1 Encode** | Van Gogh VCN 3.0 hardware supports **AV1 8/10-bit decode** only (encode requires VCN 4.0+). | **AMF H.264 / HEVC** hardware encode (verified live). |
+| **Placebo / Harmful Tweaks** | `DisableDMACopy` / `DisableBlockWrite` (ignored/stutter), `KMD_EnableInternalLargePage=2` (Compute Mode hurts gaming), `FlipQueueSize`/`Main3D` (obsolete vs Anti-Lag). | Leave untouched; rely on our verified INF defaults. |

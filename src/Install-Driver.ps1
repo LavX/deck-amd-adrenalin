@@ -17,6 +17,7 @@ param(
     [string]$WorkDir,
     [string]$PackageRoot,
     [string]$ReceiptPath,
+    [switch]$LockWindowsUpdate,
     [switch]$NoShutdownPrompt,
     [switch]$DryRun
 )
@@ -79,8 +80,8 @@ try {
     if (-not $pre.SecureBootOff) {
         throw "UEFI Secure Boot must be OFF (current UEFISecureBootEnabled=$($pre.UEFISecureBootEnabled))."
     }
-    if (-not $pre.DeckOledDetected) {
-        throw "Steam Deck OLED GPU ($($script:DeckOledHardwareIdShort)) was not detected."
+    if (-not $pre.DeckGpuDetected) {
+        throw "Steam Deck GPU (DEV_1435 OLED or DEV_163F LCD) was not detected."
     }
     $receipt.Before = $pre.Gpu
     if ($null -eq $pre.Gpu.ProblemCode -or [int]$pre.Gpu.ProblemCode -ne 0) {
@@ -94,6 +95,11 @@ try {
     $manifestPath = Join-Path $PackageRoot 'build-manifest.json'
     Assert-FileLeaf $manifestPath 'Package build manifest (run Build-Package.ps1 first)'
     $manifest = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+
+    $manifestSku = if ($manifest.PSObject.Properties.Name -contains 'Sku' -and -not [string]::IsNullOrWhiteSpace([string]$manifest.Sku)) { [string]$manifest.Sku } else { 'Oled' }
+    if ($pre.DeckSku -and $manifestSku -ine $pre.DeckSku) {
+        throw "SKU mismatch: package was built for Steam Deck $manifestSku, but this host is Steam Deck $($pre.DeckSku)."
+    }
 
     $infName = [string]$manifest.Inf.Name
     $catName = [string]$manifest.Catalog.Name
@@ -167,30 +173,32 @@ try {
         }
     }
 
-    # 3. Pre-stage the 5 Microsoft-signed sidecars
-    foreach ($sc in $SidecarDirs) {
-        $scDir = Join-Path $PackageRoot $sc
-        $scInf = @(Get-ChildItem -LiteralPath $scDir -Filter '*.inf' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
-        if ($scInf.Count -ne 1) { throw "Sidecar INF missing under $scDir" }
-        $scOut = @(& "$env:SystemRoot\System32\pnputil.exe" /add-driver $scInf[0].FullName 2>&1 | ForEach-Object { "$_" })
-        $scCode = $LASTEXITCODE
-        $receipt.SidecarStaging += [ordered]@{
-            Sidecar = $sc
-            Inf = $scInf[0].FullName
-            ExitCode = $scCode
-            Output = ($scOut -join ' | ')
+    # 3-5. Pause Windows Update GPU lock (if armed), pre-stage 5 Microsoft-signed sidecars, and run DIIRFLAG_INSTALL_AS_SET
+    $wuToken = Suspend-WuDriverLock
+    try {
+        foreach ($sc in $SidecarDirs) {
+            $scDir = Join-Path $PackageRoot $sc
+            $scInf = @(Get-ChildItem -LiteralPath $scDir -Filter '*.inf' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+            if ($scInf.Count -ne 1) { throw "Sidecar INF missing under $scDir" }
+            $scOut = @(& "$env:SystemRoot\System32\pnputil.exe" /add-driver $scInf[0].FullName 2>&1 | ForEach-Object { "$_" })
+            $scCode = $LASTEXITCODE
+            $receipt.SidecarStaging += [ordered]@{
+                Sidecar = $sc
+                Inf = $scInf[0].FullName
+                ExitCode = $scCode
+                Output = ($scOut -join ' | ')
+            }
+            if ($scCode -ne 0 -and $scCode -ne 259) {
+                throw "Failed to stage sidecar $sc (pnputil exit $scCode): $($scOut -join ' | ')"
+            }
         }
-        if ($scCode -ne 0 -and $scCode -ne 259) {
-            throw "Failed to stage sidecar $sc (pnputil exit $scCode): $($scOut -join ' | ')"
-        }
-    }
 
-    # 4. CRITICAL INVARIANT: ZERO automatic rollback / dead-man switch.
-    #    Recovery is always manual and user-initiated via Rollback-Driver.ps1.
-    $receipt.AutomaticRollbackArmed = $false
+        # CRITICAL INVARIANT: ZERO automatic rollback / dead-man switch.
+        # Recovery is always manual and user-initiated via Rollback-Driver.ps1.
+        $receipt.AutomaticRollbackArmed = $false
 
-    # 5. Deferred set install via DiInstallDriverW(DIIRFLAG_INSTALL_AS_SET)
-    $pinvoke = @'
+        if (-not ('DeckNewDevInstaller' -as [type])) {
+            $pinvoke = @'
 using System;
 using System.Runtime.InteropServices;
 public static class DeckNewDevInstaller {
@@ -198,18 +206,29 @@ public static class DeckNewDevInstaller {
     public static extern bool DiInstallDriverW(IntPtr hwndParent, string infPath, uint flags, out bool needReboot);
 }
 '@
-    Add-Type -TypeDefinition $pinvoke -ErrorAction Stop
-    $needReboot = $false
-    $ok = [DeckNewDevInstaller]::DiInstallDriverW([IntPtr]::Zero, $infPath, $InstallAsSetFlag, [ref]$needReboot)
-    $win32Err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-    $receipt.DiInstallDriver = [ordered]@{
-        Success = [bool]$ok
-        NeedReboot = [bool]$needReboot
-        Win32Error = $win32Err
-        Flags = ('0x{0:X8}' -f $InstallAsSetFlag)
+            Add-Type -TypeDefinition $pinvoke -ErrorAction Stop
+        }
+        $needReboot = $false
+        $ok = [DeckNewDevInstaller]::DiInstallDriverW([IntPtr]::Zero, $infPath, $InstallAsSetFlag, [ref]$needReboot)
+        $win32Err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        $receipt.DiInstallDriver = [ordered]@{
+            Success = [bool]$ok
+            NeedReboot = [bool]$needReboot
+            Win32Error = $win32Err
+            Flags = ('0x{0:X8}' -f $InstallAsSetFlag)
+        }
+        if (-not $ok) {
+            throw "DiInstallDriverW(DIIRFLAG_INSTALL_AS_SET) failed with Win32 error $win32Err."
+        }
+    } finally {
+        Resume-WuDriverLock -Token $wuToken
     }
-    if (-not $ok) {
-        throw "DiInstallDriverW(DIIRFLAG_INSTALL_AS_SET) failed with Win32 error $win32Err."
+
+    if ($LockWindowsUpdate) {
+        $wuLockScript = Join-Path $PSScriptRoot 'Set-WuDriverLock.ps1'
+        if (Test-Path -LiteralPath $wuLockScript -PathType Leaf) {
+            $null = & $wuLockScript -Action Lock -Sku $manifestSku
+        }
     }
 
     $receipt.AfterStage = Get-DeckGpuSnapshot
@@ -222,11 +241,11 @@ public static class DeckNewDevInstaller {
     Save-Receipt
 
     Write-Host ''
-    Write-Host "SUCCESS: AMD Adrenalin $($manifest.RadeonSoftwareVersion) ($($manifest.DriverVersion)) is staged for next cold boot." -ForegroundColor Green
+    Write-Host "SUCCESS: AMD Adrenalin $($manifest.RadeonSoftwareVersion) ($($manifest.DriverVersion), $manifestSku) is staged for next cold boot." -ForegroundColor Green
     Write-Host "Receipt: $ReceiptPath" -ForegroundColor Cyan
     Write-Host 'IMPORTANT: Perform a FULL COLD SHUTDOWN (power completely off, then power on manually).' -ForegroundColor Yellow
-    Write-Host '           Do NOT use warm Restart — AMD 25.10 KMDs require a cold power cycle.' -ForegroundColor Yellow
-    Write-Host '           After cold boot, run ".\Invoke-DeckAmd.ps1 ui -DisablePowerSaverCap" and ".\Invoke-DeckAmd.ps1 verify".' -ForegroundColor Cyan
+    Write-Host '           Do NOT use warm Restart - AMD 25.10 KMDs require a cold power cycle.' -ForegroundColor Yellow
+    Write-Host '           After cold boot, run ".\Invoke-DeckAmd.ps1 bind-sidecars", ".\Invoke-DeckAmd.ps1 ui -DisablePowerSaverCap", and ".\Invoke-DeckAmd.ps1 verify".' -ForegroundColor Cyan
 
     if (-not $NoShutdownPrompt) {
         Write-Host ''

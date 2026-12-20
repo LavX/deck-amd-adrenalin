@@ -68,12 +68,13 @@ $report = [ordered]@{
 
 # 1. PnP Device & active KMD
 $gpu = Get-DeckGpuSnapshot
-if ($null -eq $gpu) { throw 'Steam Deck OLED display adapter (DEV_1435) not found.' }
+if ($null -eq $gpu) { throw 'Steam Deck display adapter (DEV_1435 OLED or DEV_163F LCD) not found.' }
 $svcReg = Get-ItemProperty -LiteralPath ("HKLM:\SYSTEM\CurrentControlSet\Services\$($gpu.Service)") -ErrorAction SilentlyContinue
 $kmdPath = if ($svcReg -and $svcReg.ImagePath) { Resolve-KernelImagePath ([string]$svcReg.ImagePath) } else { $null }
 $kmdSha = if ($kmdPath -and (Test-Path -LiteralPath $kmdPath -PathType Leaf)) { Get-FileSha256 $kmdPath } else { $null }
 
 $report.Device = [ordered]@{
+    Sku = $gpu.Sku
     InstanceId = $gpu.InstanceId
     Name = $gpu.Name
     Status = $gpu.Status
@@ -87,9 +88,14 @@ $report.Device = [ordered]@{
 
 Check ($null -ne $gpu.ProblemCode -and [int]$gpu.ProblemCode -eq 0) "ProblemCode is $($gpu.ProblemCode) (expected 0)"
 if ($null -ne $manifest) {
+    if ($manifest.PSObject.Properties.Name -contains 'Sku' -and -not [string]::IsNullOrWhiteSpace([string]$manifest.Sku)) {
+        Check ($gpu.Sku -ieq [string]$manifest.Sku) "Host SKU is $($gpu.Sku) (expected $($manifest.Sku))"
+    }
     Check ($gpu.DriverVersion -eq [string]$manifest.DriverVersion) "DriverVersion is $($gpu.DriverVersion) (expected $($manifest.DriverVersion))"
     Check ($gpu.Service -eq [string]$manifest.ServiceName) "Service is $($gpu.Service) (expected $($manifest.ServiceName))"
-    Check ($kmdSha -eq ([string]$manifest.PatchedKmdSignedSha256).ToUpperInvariant()) "Active KMD SHA256 ($kmdSha) does not match manifest ($($manifest.PatchedKmdSignedSha256))"
+    if (-not [string]::IsNullOrWhiteSpace([string]$manifest.PatchedKmdSignedSha256)) {
+        Check ($kmdSha -eq ([string]$manifest.PatchedKmdSignedSha256).ToUpperInvariant()) "Active KMD SHA256 ($kmdSha) does not match manifest ($($manifest.PatchedKmdSignedSha256))"
+    }
 }
 
 # 2. Display mode
@@ -120,7 +126,7 @@ $kUmd = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$baseSubKey\UMD")
 $kDxc = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$baseSubKey\UMD\DXC")
 try {
     if ($kBase) {
-        foreach ($n in @('RadeonSoftwareVersion','ReleaseVersion','KMD_ForceScatterGather','KMD_EnableTtl','KMD_TurboSyncControl','EnableUlps','DisableFBCSupport','PP_GfxOffControl','DalDisableHDCP','KMD_ChillEnabled')) {
+        foreach ($n in @('RadeonSoftwareVersion','ReleaseVersion','KMD_ForceScatterGather','KMD_EnableTtl','KMD_TurboSyncControl','EnableUlps','DisableFBCSupport','PP_GfxOffControl','DalDisableHDCP','KMD_ChillEnabled','PP_VariBrightFeatureEnable','DALRULE_DISABLEVARIBRIGHTBYDEFAULT','KMD_VideoUpscaleSupport','OpenCLDriverName')) {
             $report.Registry[$n] = $kBase.GetValue($n)
         }
     }
@@ -143,6 +149,15 @@ Check ($null -ne $report.Registry['KMD_TurboSyncControl'] -and [int]$report.Regi
 Check ($null -ne $report.Registry['EnableUlps'] -and [int]$report.Registry['EnableUlps'] -eq 0) 'EnableUlps missing or != 0'
 Check ($report.Registry['UMD_ShaderCache'] -eq '32 00') "UMD\ShaderCache is '$($report.Registry['UMD_ShaderCache'])' (expected '32 00')"
 Check ([string]$report.Registry['UMD_DXC_AllowDelag'] -eq '1') 'UMD\DXC\AllowDelag != 1'
+
+# Validate Vari-Bright auto-off when present or when verifying a v1.1.0+ manifest
+$isV11Manifest = ($null -ne $manifest -and ($manifest.PSObject.Properties.Name -contains 'VsrUnlockEnabled'))
+if ($isV11Manifest -or $null -ne $report.Registry['PP_VariBrightFeatureEnable']) {
+    Check ($null -ne $report.Registry['PP_VariBrightFeatureEnable'] -and [int]$report.Registry['PP_VariBrightFeatureEnable'] -eq 0) "PP_VariBrightFeatureEnable is '$($report.Registry['PP_VariBrightFeatureEnable'])' (expected 0)"
+}
+if ($isV11Manifest -or $null -ne $report.Registry['DALRULE_DISABLEVARIBRIGHTBYDEFAULT']) {
+    Check ($null -ne $report.Registry['DALRULE_DISABLEVARIBRIGHTBYDEFAULT'] -and [int]$report.Registry['DALRULE_DISABLEVARIBRIGHTBYDEFAULT'] -eq 1) "DALRULE_DISABLEVARIBRIGHTBYDEFAULT is '$($report.Registry['DALRULE_DISABLEVARIBRIGHTBYDEFAULT'])' (expected 1)"
+}
 
 # 5. 10/10 Graphics API Matrix (x64 & x86 D3D9/D3D11/D3D12/Vulkan/OpenGL)
 Assert-FileLeaf $gfxProbe 'Graphics API probe'
@@ -192,6 +207,15 @@ if (Test-Path -LiteralPath $adlProbe -PathType Leaf) {
             Check ($num -eq 1) "ADL2 $($pair.Label) is $num (expected 1)"
         }
     }
+    if ($adlObj.PSObject.Properties.Name -contains 'opencl' -and $adlObj.opencl) {
+        $report['OpenCl'] = $adlObj.opencl
+        if (-not [bool]$adlObj.opencl.available) {
+            Write-Warning 'OpenCL platform not active yet. Run ".\Invoke-DeckAmd.ps1 bind-sidecars" (or .\tools\Sync-Sidecars.ps1) as Admin to bind WHQL AMDOCL + AMDFDANS.'
+        }
+    }
+    if ($adlObj.PSObject.Properties.Name -contains 'sidecars' -and $adlObj.sidecars) {
+        $report['Sidecars'] = $adlObj.sidecars
+    }
 }
 
 # 7. VCN3 / AMF / D3D11 Video Decode probe
@@ -228,13 +252,16 @@ if ($parent -and -not (Test-Path -LiteralPath $parent)) { $null = New-Item -Item
 [IO.File]::WriteAllText($ReportPath, ($report | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
 
 Write-Host "=== Post-Boot Verification: $(if ($report.Passed) { 'PASS' } else { 'FAIL' }) ===" -ForegroundColor $(if ($report.Passed) { 'Green' } else { 'Red' })
-Write-Host "  Driver : $($report.Device.DriverVersion) ($($report.Device.PublishedInf), ProblemCode=$($report.Device.ProblemCode))"
+Write-Host "  Driver : $($report.Device.DriverVersion) ($($report.Device.PublishedInf), Sku=$($report.Device.Sku), ProblemCode=$($report.Device.ProblemCode))"
 if ($report.DisplayMode) {
     Write-Host "  Mode   : $($report.DisplayMode.Width)x$($report.DisplayMode.Height)@$($report.DisplayMode.RefreshRateHz)Hz"
 }
 Write-Host "  3D APIs: $(@($gfxResults | Where-Object { $_.Success }).Count) / $($gfxResults.Count) PASS"
 if ($report.VideoCaps) {
     Write-Host "  VCN3   : $($report.VideoCaps.DecoderProfileCount) DXVA profiles | AMF AVC=$($report.VideoCaps.AvcEncodeInitOk) HEVC=$($report.VideoCaps.HevcEncodeInitOk)"
+}
+if ($report.Contains('OpenCl') -and $report['OpenCl']) {
+    Write-Host "  OpenCL : Available=$($report['OpenCl'].available) ($($report['OpenCl'].device_name))"
 }
 Write-Host "  Events : $($report.EventLogErrorsSinceBoot) Display/TDR errors since boot"
 if ($failures.Count -gt 0) {

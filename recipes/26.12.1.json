@@ -7,6 +7,10 @@
     "driver_date": "12/10/2026",
     "release_version": "25.10.45.35-261204a-206915C-AMD-Software-Adrenalin-Edition",
     "target_hardware_id": "PCI\\VEN_1002&DEV_1435&SUBSYS_01231002&REV_AE",
+    "supported_skus": {
+      "Oled": "PCI\\VEN_1002&DEV_1435&SUBSYS_01231002&REV_AE",
+      "Lcd": "PCI\\VEN_1002&DEV_163F&SUBSYS_01231002&REV_AE"
+    },
     "release_notes_url": "https://www.amd.com/en/resources/support-articles/release-notes/RN-RAD-WIN-26-12-1.html"
   },
   "installer": {
@@ -24,17 +28,52 @@
     "source_sha256": "3C8CE8CC5CA8E99F81137D686C27287DDB307C57874E0D038CC3826D7F5590B1",
     "source_pe_checksum": "0x0620F951",
     "expected_unsigned_size": 102740992,
-    "expected_unsigned_sha256": "2F930BA39BAB417DCA3B3C40276D717DBDCBD2AD60A6983D769207A0F81F3E55",
-    "expected_unsigned_pe_checksum": "0x062032F0",
+    "expected_unsigned_sha256": "002AA953E86C4EF11FD85EDBA72673B7F17575DEED6AD05986D63EF8540022C7",
+    "expected_unsigned_pe_checksum": "0x06205D04",
     "body_0x163f_before": 18,
     "body_0x163f_after": 7,
     "body_0x1435_before": 25,
-    "body_0x1435_after": 36
+    "body_0x1435_after": 36,
+    "variants": {
+      "oled_vsr": {
+        "sku": "Oled",
+        "vsr_unlock": true,
+        "patch_count": 14,
+        "size": 102740992,
+        "pe_checksum": "0x06205D04",
+        "sha256": "002AA953E86C4EF11FD85EDBA72673B7F17575DEED6AD05986D63EF8540022C7"
+      },
+      "oled_no_vsr": {
+        "sku": "Oled",
+        "vsr_unlock": false,
+        "patch_count": 13,
+        "size": 102740992,
+        "pe_checksum": "0x062032F0",
+        "sha256": "2F930BA39BAB417DCA3B3C40276D717DBDCBD2AD60A6983D769207A0F81F3E55"
+      },
+      "lcd_vsr": {
+        "sku": "Lcd",
+        "vsr_unlock": true,
+        "patch_count": 3,
+        "size": 102740992,
+        "pe_checksum": "0x06208362",
+        "sha256": "8977A7941D1F621E1AD7471C0A5ED39F82940BAD8536C347E8C3B3CECA487108"
+      },
+      "lcd_no_vsr": {
+        "sku": "Lcd",
+        "vsr_unlock": false,
+        "patch_count": 2,
+        "size": 102740992,
+        "pe_checksum": "0x0620594E",
+        "sha256": "721D72672349F41599B17CFBEA4C8271FEA1BE116388B86655CDAC6F71FD8E77"
+      }
+    }
   },
   "patches": [
     {
       "id": 1,
       "name": "AMDGCF internal verifier bypass",
+      "skus": ["Oled", "Lcd"],
       "section": ".text",
       "offset": "0x00056490",
       "va": "0x140056A90",
@@ -49,6 +88,7 @@
     {
       "id": 2,
       "name": "Van Gogh VCE SWIP-12 skip",
+      "skus": ["Oled", "Lcd"],
       "section": ".text",
       "offset": "0x0046620B",
       "va": "0x14046680B",
@@ -63,6 +103,7 @@
     {
       "id": 3,
       "name": "Gate C6-A ScatterGather Van Gogh exception",
+      "skus": ["Oled"],
       "section": ".text",
       "offset": "0x0001A424",
       "va": "0x14001AA24",
@@ -77,6 +118,7 @@
     {
       "id": 4,
       "name": "Boot-display classifier",
+      "skus": ["Oled"],
       "section": ".text",
       "offset": "0x000DD3EF",
       "va": "0x1400DD9EF",
@@ -91,6 +133,7 @@
     {
       "id": 5,
       "name": "Gate C6-B TurboSync / Enhanced Sync allowlist",
+      "skus": ["Oled"],
       "section": ".text",
       "offset": "0x00194A58",
       "va": "0x140195058",
@@ -105,6 +148,7 @@
     {
       "id": 6,
       "name": "Van Gogh 4KB alignment/query fix (26.12.1+)",
+      "skus": ["Oled"],
       "section": ".text",
       "offset": "0x002E918B",
       "va": "0x1402E978B",
@@ -119,6 +163,7 @@
     {
       "id": 7,
       "name": "Van Gogh engine/segment flag fix (26.12.1+)",
+      "skus": ["Oled"],
       "section": ".text",
       "offset": "0x002EBDD8",
       "va": "0x1402EC3D8",
@@ -133,6 +178,7 @@
     {
       "id": 8,
       "name": "APU platform capability predicate",
+      "skus": ["Oled"],
       "section": ".text",
       "offset": "0x00503570",
       "va": "0x140503B70",
@@ -147,6 +193,7 @@
     {
       "id": 9,
       "name": "TTL backend row REV_AE",
+      "skus": ["Oled"],
       "section": ".rdata",
       "offset": "0x009F7CB0",
       "va": "0x1409F84B0",
@@ -161,6 +208,7 @@
     {
       "id": 10,
       "name": "TTL backend row REV_AF",
+      "skus": ["Oled"],
       "section": ".rdata",
       "offset": "0x009F7D00",
       "va": "0x1409F8500",
@@ -175,6 +223,7 @@
     {
       "id": 11,
       "name": "Supported PCI-device membership table",
+      "skus": ["Oled"],
       "section": ".data",
       "offset": "0x00C6E4F0",
       "va": "0x140C6F4F0",
@@ -189,6 +238,7 @@
     {
       "id": 12,
       "name": "Family-0x90 Van Gogh ASIC-caps row",
+      "skus": ["Oled"],
       "section": ".data",
       "offset": "0x00DB99F4",
       "va": "0x140DBA9F4",
@@ -203,6 +253,7 @@
     {
       "id": 13,
       "name": "PAGEKMDD ActiveCrashRecoverySupport table",
+      "skus": ["Oled"],
       "section": "PAGEKMDD",
       "offset": "0x01941A68",
       "va": "0x1419B9068",
@@ -213,6 +264,22 @@
       "before_disasm": null,
       "after_disasm": null,
       "purpose": "Include DEV_1435 in KMD_ActiveCrashRecoverySupport device table."
+    },
+    {
+      "id": 14,
+      "name": "vsr_vangogh_unlock",
+      "skus": ["Oled", "Lcd"],
+      "optional_group": "vsr",
+      "section": ".text",
+      "offset": "0x00199A7E",
+      "va": "0x14019A07E",
+      "before": "0F 87 8E 00 00 00",
+      "after": "90 90 90 90 90 90",
+      "guard_offset": "0x00199A67",
+      "guard_bytes": "8D 86 6A FF FF FF A9 FB FF FF FF 74 10 41 8D 86 00 E7 FF FF 83 F8 01 0F 87 8E 00 00 00 48 8B 13",
+      "before_disasm": "ja 0x14019a112",
+      "after_disasm": "nop ; nop ; nop ; nop ; nop ; nop",
+      "purpose": "Bypass APU allowlist rejection in KMD_VideoUpscaleSupport factory (0x140199F40) so Van Gogh RDNA 2 instantiates AMD Video Super Resolution (VideoUpscale)."
     }
   ],
   "skipped_0x163f_sites": [
