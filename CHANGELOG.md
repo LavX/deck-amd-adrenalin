@@ -4,6 +4,21 @@ All notable changes to `deck-amd-adrenalin` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-30
+
+### Added ("Max-FPS Toolkit")
+- **Reversible Adrenalin & Windows 11 Max-FPS Preset (`src/Set-PerformanceProfile.ps1` / `Invoke-DeckAmd.ps1 perf-profile`):**
+  - Pure Windows PowerShell 5.1 helper (`-Action Status|Apply|Reset`, `-Tessellation 16|8|App`, `-DisableAntiLag`, `-SkipWindowsTweaks`, `-DryRun`) with automatic pre-change JSON backup for exact 1-command rollback.
+  - Applies verified free FPS wins using exact UTF-16LE (no trailing null) `0000\UMD` `REG_BINARY` encoding: Texture Filtering Quality = Performance (`TFQ='2'`), Surface Format Optimization (`SurfaceFormatReplacements='1'`), Tessellation 16x/8x override (`Tessellation_OPTION='2'`, `Tessellation='16'` / `'8'`), Shader Cache Always On (`'2'`), FSR 4.1 global override (`'1'`), Anti-Stuttering (`'1'`), Anti-Lag (`KMD_DeLagEnabled=1`), clears `KMD_ChillEnabled=0` & leftover `DalLogMask_Display Connectivity` DCE trace logging, resets stale `PROFILE_POWERSAVER`, disables Windows `GameDVR` capture hooks, and enables Windows `Game Mode` (`AutoGameModeEnabled=1`).
+  - Explicitly preserves `DalBr3SdrSupport = 2` and DMUB ABM v2.4 backlight safety (`PP_VariBrightFeatureEnable` untouched).
+- **Per-Game Single-Player Boost Helper (`src/Install-GameBoost.ps1` / `Invoke-DeckAmd.ps1 game-boost`):**
+  - Pure Windows PowerShell 5.1 installer/uninstaller (`-Tool dxvk-gplasync|dxvk|optiscaler`, `-Action Install|Uninstall|Status`, `-Arch Auto|x64|x86`, `-Api d3d11|d3d9|all`, `-ProxyDll dxgi.dll|winmm.dll|version.dll`, `-DryRun`) with PE32/PE32+ auto-detection, upstream GitHub/GitLab download + local caching (zero binaries in Git), Steam Deck OLED-tuned `dxvk.conf` / `OptiScaler.ini`, automatic original-file backup, and 1-command clean uninstall.
+  - Fail-closed **anti-cheat safety guard** scanning game directories for EasyAntiCheat, BattlEye, Vanguard, FACEIT, Ricochet, GameGuard, XignCode, nProtect, and EA Anti-Cheat (refuses install without explicit `-Force`).
+- **Docked External Monitor `59 Hz` Support (`src/Verify-PostBoot.ps1`):**
+  - Cleanly recognizes `59 Hz` (`59.94 Hz` integer rounding) and external display modes when docked to an HDMI/DisplayPort monitor instead of flagging a false refresh-rate warning.
+- **Documentation Upgrades (`docs/FEATURES.md`, `docs/TROUBLESHOOTING.md`):**
+  - Added stability-first **Valve Stock OLED BIOS Undervolting Guide** (`-20 mV` starting point + hardware CMOS reset shortcut), `perf-profile` & `game-boost` references, and a **Windows 11 15W APU Overhead Checklist**.
+
 ## [1.1.0] - 2026-12-20
 
 ### Added ("Max Unlocks" — Steam Deck OLED & LCD)

@@ -174,3 +174,29 @@ Run:
 1. Confirm the new driver is active after a full cold shutdown (`.\Invoke-DeckAmd.ps1 verify` → `DriverVersion` should be `32.0.21045.35002`).
 2. Re-run `.\Invoke-DeckAmd.ps1 ui -FetchUi -DisablePowerSaverCap` (or `.\Install-UiBundle.ps1` from `deck-amd-adrenalin-<ver>-ui.zip`) as Administrator.
 3. Verify `RadeonSoftware.exe` starts cleanly and matches `26.12.1`.
+
+---
+
+## 12. Windows 11 15W APU Overhead & Performance Checklist
+
+On a power-constrained 15W 4-core Zen 2 APU, background CPU polling, hidden FPS caps, and full SSDs steal far more performance than on a desktop PC. Check these first if FPS or 1% lows feel lower than expected:
+
+1. **Apply the Reversible Max-FPS Preset:**
+   ```powershell
+   .\Invoke-DeckAmd.ps1 perf-profile -Action Apply
+   ```
+   Disables Windows `GameDVR` capture hooks, enables `Game Mode`, sets Texture Filtering to Performance, enables Surface Format Optimization, caps heavy tessellation (16x), enables Anti-Lag, clears stale `PROFILE_POWERSAVER` / `KMD_ChillEnabled`, and disables DCE trace logging (`-Action Reset` reverts cleanly).
+2. **Audit `Handheld Companion` Polling & `AutoTDP` Caps:**
+   - Check `Handheld Companion` settings for aggressive low-ms polling (`MasterInterval = 2 ms` = 500 Hz polling can burn ~30% of one CPU core continuously!). Raising polling interval or disabling unused overlays/DSU/monitoring cuts background CPU tax dramatically.
+   - Check your `Default` profile for hidden `AutoTDPRequestedFPS` or RTSS `FramerateValue` caps (e.g., an active 45 FPS cap will throttle TDP and cap every game unless intended).
+3. **Keep `>= 15%` Free Space on the Internal NVMe (`C:`):**
+   - When an NVMe SSD exceeds ~90–95% full, SLC write-cache exhaustion causes noticeable shader-cache and asset-streaming micro-stutters. Move large games to microSD or prune stale installer caches.
+4. **Trim Startup Game Launchers:**
+   - Disable auto-start on secondary storefronts (Epic, EA App, GOG Galaxy, Ubisoft Connect) in *Task Manager → Startup apps* so only the launcher you are actively playing consumes RAM and CPU.
+5. **BIOS Undervolt Recovery (If Unstable):**
+   - If testing Valve's stock BIOS Voltage Offset (`Setup Utility → Advanced Settings`, start at `-20 mV`) causes a crash or no-POST, hold **Volume Down (`-`) + `...` + Power** simultaneously until the LED blinks / Steam logo appears to perform a hardware CMOS reset back to `0 mV`.
+6. **Clean Rollback of Per-Game `game-boost` Wrappers:**
+   - If a game crashes or behaves strangely after deploying `DXVK-GPLAsync`, `DXVK`, or `OptiScaler`, revert cleanly in one command:
+     ```powershell
+     .\Invoke-DeckAmd.ps1 game-boost -GameDir "<path-to-game>" -Action Uninstall
+     ```

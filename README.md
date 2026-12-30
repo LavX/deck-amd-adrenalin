@@ -3,7 +3,7 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6.svg)](#prerequisites--tradeoffs)
 [![Target: Steam Deck OLED & LCD](https://img.shields.io/badge/Steam%20Deck-OLED%20(1435)%20%26%20LCD%20(163F)-1b2838.svg)](#before-vs-after)
-[![Verified: Adrenalin 26.12.1 (v1.1.0)](https://img.shields.io/badge/Adrenalin-26.12.1%20(v1.1.0%20Max%20Unlocks)-ED1C24.svg)](CHANGELOG.md)
+[![Verified: Adrenalin 26.12.1 (v1.2.0)](https://img.shields.io/badge/Adrenalin-26.12.1%20(v1.2.0%20Max--FPS)-ED1C24.svg)](CHANGELOG.md)
 
 **Zero-dependency Windows PowerShell 5.1 toolkit to download, patch, sign, install, and verify official AMD Software: Adrenalin Edition (`25.10.45.xx` RDNA 2 branch) drivers on Steam Deck OLED (`DEV_1435`) and Steam Deck LCD (`DEV_163F`) running Windows 11.**
 
@@ -109,13 +109,17 @@ Open an **elevated (Administrator) Windows PowerShell 5.1** window in the cloned
 ```powershell
 # 5. Install matching Adrenalin 26.12.1 UI (pass -FetchUi if you don't have local extracted UI files),
 #    clear any 60 FPS Power Saver / Chill cap, bind OpenCL 2.1 / HIP 6 + WHQL Noise Suppression sidecars,
-#    and re-arm Windows Update GPU protection
+#    apply the reversible Max-FPS gaming preset, and re-arm Windows Update GPU protection
 .\Invoke-DeckAmd.ps1 ui -DisablePowerSaverCap
 .\Invoke-DeckAmd.ps1 bind-sidecars
+.\Invoke-DeckAmd.ps1 perf-profile -Action Apply
 .\Invoke-DeckAmd.ps1 wu-lock
 
 # 6. Run full post-boot verification (10/10 Graphics APIs, ADL2/VSR unlocks, live OpenCL 2.1 + HIP 6, VCN3, Event Log)
 .\Invoke-DeckAmd.ps1 verify
+
+# Optional (single-player titles ONLY): deploy DXVK-GPLAsync, DXVK, or OptiScaler (FSR 4.1) into a game folder
+.\Invoke-DeckAmd.ps1 game-boost -GameDir "C:\Games\MySinglePlayerGame" -Tool dxvk-gplasync -Action Install
 ```
 
 ### Rolling Back to Stock Valve Driver
@@ -145,7 +149,9 @@ To target a specific DriverStore INF instead of auto-detecting Valve's stock dri
 | `.\Invoke-DeckAmd.ps1 bind-sidecars` | **Yes** | Binds our patched `amdocl.inf` (OpenCL 2.1 + AMD HIP 6 `gfx1033`) and `26.12.1` Microsoft WHQL sidecars (`amdfdans.inf`, `amdwin.inf`, `amdfendr.inf`, `amdxe.inf`), registering OpenCL via `regamdcomp.exe` (`-DryRun` supported). |
 | `.\Invoke-DeckAmd.ps1 wu-lock` | **Yes** | Reversible Windows Update blocker (`DenyDeviceIDs`) targeting ONLY Steam Deck GPU PCI IDs (`-Sku Auto\|Oled\|Lcd\|All`); works on both Windows 11 Home & Pro. |
 | `.\Invoke-DeckAmd.ps1 wu-unlock` | **Yes** | Cleanly removes Steam Deck GPU `DenyDeviceIDs` entries while preserving unrelated user policies. |
-| `.\Invoke-DeckAmd.ps1 verify` | No | Verifies active KMD/DriverStore hash, OLED Brightness3 (`DalBr3SdrSupport=2` + `{db524086...}\brightness` + `PP_VariBrightFeatureEnable != 0` + `WmiMonitorBrightness`), Event Log health, x64/x86 D3D9/11/12/Vulkan/OpenGL, live ADL2 + `ADL2_MMD_Features_Caps`, live OpenCL 2.1 & HIP 6 (`gfx1033`), sidecar binding, and VCN3 DXVA/AMF. |
+| `.\Invoke-DeckAmd.ps1 verify` | No | Verifies active KMD/DriverStore hash, OLED Brightness3 (`DalBr3SdrSupport=2` + `{db524086...}\brightness` + `PP_VariBrightFeatureEnable != 0` + `WmiMonitorBrightness`), docked external `59 Hz` / `60 Hz` displays, Event Log health, x64/x86 D3D9/11/12/Vulkan/OpenGL, live ADL2 + `ADL2_MMD_Features_Caps`, live OpenCL 2.1 & HIP 6 (`gfx1033`), sidecar binding, and VCN3 DXVA/AMF. |
+| `.\Invoke-DeckAmd.ps1 perf-profile` | **Yes** (`Apply`/`Reset`) | 100% reversible Max-FPS gaming preset (`-Action Status\|Apply\|Reset`, `-Tessellation 16\|8\|App`, `-DisableAntiLag`, `-SkipWindowsTweaks`, `-DryRun`): Texture Filtering Performance (`TFQ=2`), Surface Format Optimization, Tessellation 16x/8x override, Anti-Lag, FSR 4.1 override, Shader Cache Always On, GameDVR off, Game Mode on (leaves `DalBr3SdrSupport=2` & ABM v2.4 untouched). |
+| `.\Invoke-DeckAmd.ps1 game-boost` | No | Per-game **single-player-only** helper (`-GameDir`, `-Tool dxvk-gplasync\|dxvk\|optiscaler`, `-Action Install\|Uninstall\|Status`, `-Arch Auto\|x64\|x86`, `-Api d3d11\|d3d9\|all`, `-ProxyDll dxgi.dll\|winmm.dll\|version.dll`, `-DryRun`) with fail-closed anti-cheat guard, automatic backup, and 1-command rollback. |
 | `.\Invoke-DeckAmd.ps1 rollback` | **Yes** | Manual rollback to stock Valve `u0403558.inf` (or `-TargetInf oemXX.inf`). |
 | `.\Invoke-DeckAmd.ps1 check-updates` | No | Checks `drivers.amd.com` for the latest official WHQL `win11-c.exe` Adrenalin release (and optional GitHub Release tag status). |
 | `.\Invoke-DeckAmd.ps1 release` | No | Builds compact prepatched Release ZIPs (`-Sku Oled\|Lcd`, `-BuildUiBundle` for companion `ui.zip`), `SHA256SUMS.txt`, `patch-receipt.json`, `build-manifest.json`, and `release-notes.md`. |

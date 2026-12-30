@@ -9,6 +9,8 @@
     .\Invoke-DeckAmd.ps1 bind-sidecars
     .\Invoke-DeckAmd.ps1 wu-lock
     .\Invoke-DeckAmd.ps1 ui -FetchUi -DisablePowerSaverCap
+    .\Invoke-DeckAmd.ps1 perf-profile -Action Status
+    .\Invoke-DeckAmd.ps1 game-boost -GameDir "C:\Games\MySinglePlayerGame" -Tool dxvk-gplasync -Action Status
     .\Invoke-DeckAmd.ps1 verify
     .\Invoke-DeckAmd.ps1 rollback
     .\Invoke-DeckAmd.ps1 clean
@@ -16,7 +18,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('', 'help', 'doctor', 'check-updates', 'build', 'release', 'install', 'bind-sidecars', 'wu-lock', 'wu-unlock', 'ui', 'verify', 'rollback', 'clean')]
+    [ValidateSet('', 'help', 'doctor', 'check-updates', 'build', 'release', 'install', 'bind-sidecars', 'wu-lock', 'wu-unlock', 'ui', 'perf-profile', 'game-boost', 'verify', 'rollback', 'clean')]
     [string]$Command = '',
 
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -47,6 +49,8 @@ function Show-Usage {
     Write-Host '  wu-lock        [Admin] Block Windows Update from downgrading the Steam Deck GPU driver (run post-boot)'
     Write-Host '  wu-unlock      [Admin] Remove the Steam Deck GPU Windows Update DenyDeviceIDs lock'
     Write-Host '  ui             [Admin] Install official Adrenalin UI (-FetchUi, -DisablePowerSaverCap)'
+    Write-Host '  perf-profile   [Admin*] Reversible AMD Max-FPS & Win11 gaming profile (-Action Status|Apply|Reset; *Status non-admin)'
+    Write-Host '  game-boost     Reversible per-game single-player DXVK-GPLAsync / DXVK / OptiScaler helper (anti-cheat guarded)'
     Write-Host '  verify         Read-only post-boot check: 10/10 3D APIs, ADL2/OpenCL/HIP 6, brightness/ABM, VCN3, Event Log'
     Write-Host '  rollback       [Admin] Manual rollback to stock Valve display driver (or -TargetInf oemXX.inf)'
     Write-Host '  clean          Remove temporary .work\ build artifacts (leaves installed driver & cert intact)'
@@ -251,6 +255,8 @@ switch ($Command) {
         Invoke-ForwardedScript (Join-Path $srcDir 'Set-WuDriverLock.ps1') $wuArgs
     }
     'ui'            { Invoke-ForwardedScript (Join-Path $srcDir 'Install-AdrenalinUI.ps1') $ForwardArgs }
+    'perf-profile'  { Invoke-ForwardedScript (Join-Path $srcDir 'Set-PerformanceProfile.ps1') $ForwardArgs }
+    'game-boost'    { Invoke-ForwardedScript (Join-Path $srcDir 'Install-GameBoost.ps1') $ForwardArgs }
     'verify'        { Invoke-ForwardedScript (Join-Path $srcDir 'Verify-PostBoot.ps1') $ForwardArgs }
     'rollback'      { Invoke-ForwardedScript (Join-Path $srcDir 'Rollback-Driver.ps1') $ForwardArgs }
 }

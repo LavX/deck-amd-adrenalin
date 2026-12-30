@@ -98,16 +98,23 @@ if ($null -ne $manifest) {
     }
 }
 
-# 2. Display mode
+# 2. Display mode (handles both internal 800x1280/1280x800@45-90Hz and docked external monitors e.g. 59.94Hz reported as 59Hz)
 $vc = Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -eq $gpu.InstanceId } | Select-Object -First 1
 if ($vc) {
+    $w = [int]$vc.CurrentHorizontalResolution
+    $h = [int]$vc.CurrentVerticalResolution
+    $hz = [int]$vc.CurrentRefreshRate
+    $isInternalRes = (($w -eq 800 -and $h -eq 1280) -or ($w -eq 1280 -and $h -eq 800))
+    $isDocked = (-not $isInternalRes -and $w -gt 0 -and $h -gt 0)
     $report.DisplayMode = [ordered]@{
-        Width = $vc.CurrentHorizontalResolution
-        Height = $vc.CurrentVerticalResolution
-        RefreshRateHz = $vc.CurrentRefreshRate
+        Width = $w
+        Height = $h
+        RefreshRateHz = $hz
         BitsPerPixel = $vc.CurrentBitsPerPixel
+        DockedExternal = $isDocked
     }
-    Check ($vc.CurrentRefreshRate -ge 60) "Unexpected refresh rate: $($vc.CurrentRefreshRate) Hz"
+    $minHz = if ($isDocked) { 50 } else { 45 }
+    Check ($hz -ge $minHz) "Unexpected refresh rate: $hz Hz (expected >= $minHz Hz; note 59.94 Hz external monitors report 59 Hz)"
 }
 
 # 3. System Event Log health since boot (Display / TDR 4101 / amdkmdag errors)
@@ -296,7 +303,8 @@ if ($parent -and -not (Test-Path -LiteralPath $parent)) { $null = New-Item -Item
 Write-Host "=== Post-Boot Verification: $(if ($report.Passed) { 'PASS' } else { 'FAIL' }) ===" -ForegroundColor $(if ($report.Passed) { 'Green' } else { 'Red' })
 Write-Host "  Driver : $($report.Device.DriverVersion) ($($report.Device.PublishedInf), Sku=$($report.Device.Sku), ProblemCode=$($report.Device.ProblemCode))"
 if ($report.DisplayMode) {
-    Write-Host "  Mode   : $($report.DisplayMode.Width)x$($report.DisplayMode.Height)@$($report.DisplayMode.RefreshRateHz)Hz"
+    $dockTag = if ($report.DisplayMode.DockedExternal) { ' (docked external)' } else { '' }
+    Write-Host "  Mode   : $($report.DisplayMode.Width)x$($report.DisplayMode.Height)@$($report.DisplayMode.RefreshRateHz)Hz$dockTag"
 }
 if ($report.Contains('Brightness') -and $report['Brightness']) {
     Write-Host "  Panel  : Brightness Active=$($report['Brightness'].Active) | Levels=$($report['Brightness'].Levels) | Current=$($report['Brightness'].CurrentBrightness)% | Br3=$($report['Brightness'].Brightness3Enabled)"

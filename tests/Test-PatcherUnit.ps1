@@ -39,6 +39,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $patcherPath = Join-Path $repoRoot 'src\Patch-VanGoghKmd.ps1'
 $computePatcherPath = Join-Path $repoRoot 'src\Patch-VanGoghCompute.ps1'
+$gameBoostPath = Join-Path $repoRoot 'src\Install-GameBoost.ps1'
 $recipePath = Join-Path $repoRoot 'recipes\26.12.1.json'
 
 if (-not (Test-Path -LiteralPath $patcherPath -PathType Leaf)) {
@@ -46,6 +47,9 @@ if (-not (Test-Path -LiteralPath $patcherPath -PathType Leaf)) {
 }
 if (-not (Test-Path -LiteralPath $computePatcherPath -PathType Leaf)) {
     throw "Compute patcher script missing: $computePatcherPath"
+}
+if (-not (Test-Path -LiteralPath $gameBoostPath -PathType Leaf)) {
+    throw "GameBoost script missing: $gameBoostPath"
 }
 if (-not (Test-Path -LiteralPath $recipePath -PathType Leaf)) {
     throw "Recipe missing: $recipePath"
@@ -575,7 +579,75 @@ try {
     }
 
     # -------------------------------------------------------------------------
-    # Test 8 (Optional): Real 26.12.1 KMD Recipe == Pattern equivalence (Oled & Lcd)
+    # Test 8: Offline Install-GameBoost.ps1 (PE32+/PE32 arch, anti-cheat guard, Install->Status->Uninstall)
+    # -------------------------------------------------------------------------
+    Invoke-TestCase 'Install-GameBoost.ps1 PE32+/PE32 arch detection, anti-cheat guard, and Install/Status/Uninstall round-trip' {
+        $game64 = Join-Path $tmpRoot 'mock-game-x64'
+        $game32 = Join-Path $tmpRoot 'mock-game-x86'
+        $gameAc = Join-Path $tmpRoot 'mock-game-eac'
+        $null = New-Item -ItemType Directory -Path $game64, $game32, $gameAc -Force
+
+        [IO.File]::WriteAllBytes((Join-Path $game64 'Game64.exe'), (New-SyntheticComputePe))
+        [IO.File]::WriteAllBytes((Join-Path $game32 'Game32.exe'), (New-SyntheticComputePe -Is32Bit))
+        [IO.File]::WriteAllBytes((Join-Path $gameAc 'OnlineGame.exe'), (New-SyntheticComputePe))
+        $null = New-Item -ItemType Directory -Path (Join-Path $gameAc 'EasyAntiCheat') -Force
+        [IO.File]::WriteAllText((Join-Path $gameAc 'EasyAntiCheat\EasyAntiCheat_EOS.dll'), 'stub')
+
+        # Pre-existing dxgi.dll to verify backup + exact SHA256 restoration on Uninstall
+        $origDxgiPath = Join-Path $game64 'dxgi.dll'
+        $origDxgiText = 'ORIGINAL-DXGI-STUB-BYTES-12345'
+        [IO.File]::WriteAllText($origDxgiPath, $origDxgiText)
+        $origDxgiSha = (Get-FileHash -LiteralPath $origDxgiPath -Algorithm SHA256).Hash.ToUpperInvariant()
+
+        # 1. Verify PE32+ and PE32 auto-detection via Status
+        $st64 = & $gameBoostPath -GameDir $game64 -Action Status
+        Assert-True ($st64.detected_arch -eq 'x64' -and $st64.primary_exe -eq 'Game64.exe') "Expected x64/Game64.exe, got $($st64.detected_arch)/$($st64.primary_exe)"
+        Assert-True ($st64.anticheat_blocked -eq $false -and $st64.boost_active -eq $false) 'Clean x64 dir should have 0 anti-cheat hits and no active boost'
+
+        $st32 = & $gameBoostPath -GameDir $game32 -Action Status
+        Assert-True ($st32.detected_arch -eq 'x86' -and $st32.primary_exe -eq 'Game32.exe') "Expected x86/Game32.exe, got $($st32.detected_arch)/$($st32.primary_exe)"
+
+        # 2. Verify fail-closed anti-cheat guard blocks Install without -Force
+        $acBlocked = $false
+        try {
+            $null = & $gameBoostPath -GameDir $gameAc -Tool dxvk-gplasync -Action Install -DryRun
+        } catch {
+            $acBlocked = ($_.Exception.Message -match 'Anti-cheat safety guard blocked')
+        }
+        Assert-True $acBlocked 'Install-GameBoost.ps1 did not fail closed on EasyAntiCheat directory'
+
+        # 3. Create synthetic DXVK-GPLAsync .zip archive and run full Install -> Status -> Uninstall round-trip
+        $mockStage = Join-Path $tmpRoot 'mock-dxvk-stage'
+        $mockX64 = Join-Path $mockStage 'dxvk-gplasync-v9.9.9-1\x64'
+        $null = New-Item -ItemType Directory -Path $mockX64 -Force
+        [IO.File]::WriteAllText((Join-Path $mockX64 'd3d11.dll'), 'MOCK-DXVK-D3D11')
+        [IO.File]::WriteAllText((Join-Path $mockX64 'dxgi.dll'),  'MOCK-DXVK-DXGI')
+        $mockZip = Join-Path $tmpRoot 'mock-dxvk-gplasync.zip'
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::CreateFromDirectory($mockStage, $mockZip)
+
+        $insRes = & $gameBoostPath -GameDir $game64 -Tool dxvk-gplasync -Api d3d11 -LocalArchivePath $mockZip
+        Assert-True ($insRes.arch -eq 'x64') 'Expected x64 install'
+        Assert-True (@($insRes.deployed_files).Count -eq 3) "Expected 3 deployed files (d3d11, dxgi, dxvk.conf), got $(@($insRes.deployed_files).Count)"
+        Assert-True (@($insRes.backed_up_files).Count -eq 1 -and $insRes.backed_up_files[0].name -eq 'dxgi.dll') 'Expected pre-existing dxgi.dll to be backed up'
+        $confText = [IO.File]::ReadAllText((Join-Path $game64 'dxvk.conf'))
+        Assert-True ($confText -match 'dxvk\.enableAsync\s*=\s*true' -and $confText -match 'dxvk\.gplAsyncCache\s*=\s*true') 'dxvk.conf missing OLED async settings'
+
+        $stActive = & $gameBoostPath -GameDir $game64 -Action Status
+        Assert-True ($stActive.boost_active -eq $true -and $stActive.active_manifest.tool -eq 'dxvk-gplasync') 'Status did not reflect active boost'
+
+        $unRes = & $gameBoostPath -GameDir $game64 -Action Uninstall
+        Assert-True ($unRes.uninstalled -eq $true -and @($unRes.removed_files).Count -eq 3 -and @($unRes.restored_files).Count -eq 1) 'Unexpected uninstall counts'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $game64 'd3d11.dll'))) 'd3d11.dll not removed on uninstall'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $game64 'dxvk.conf'))) 'dxvk.conf not removed on uninstall'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $game64 '.deck-amd-boost-manifest.json'))) 'Manifest not removed on uninstall'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $game64 '.deck-amd-boost-backup'))) 'Backup dir not removed on uninstall'
+        $restoredSha = (Get-FileHash -LiteralPath $origDxgiPath -Algorithm SHA256).Hash.ToUpperInvariant()
+        Assert-True ($restoredSha -eq $origDxgiSha) 'Original dxgi.dll was not restored bit-identically'
+    }
+
+    # -------------------------------------------------------------------------
+    # Test 9 (Optional): Real 26.12.1 KMD Recipe == Pattern equivalence (Oled & Lcd)
     # -------------------------------------------------------------------------
     if ($ExtractedKmdPath) {
         Invoke-TestCase 'Real 26.12.1 KMD Recipe == Pattern byte-for-byte equivalence (Oled 13/14 & Lcd 2/3)' {

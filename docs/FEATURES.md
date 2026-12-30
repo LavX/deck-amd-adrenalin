@@ -49,9 +49,51 @@ Verified across both 64-bit (`x64`) and 32-bit (`x86`) probes with zero WARP/sof
   - Setting **`DalBr3SdrSupport = 2`** in `amddeckoled.inf` restores Valve `11002`'s exact default (`DalBrightnessDDI = 3`, `DalNitsBasedBrightness = 1`, `{db524086-ba90-4e1e-be42-894e94ecf289}\brightness` Enabled) — restoring smooth `6–496 nits` physical OLED brightness slider control and **`DeckLux`** adaptive brightness with zero KMD patch bytes!
   - In addition, `amddeckoled.inf` keeps `PP_VariBrightFeatureEnable` and `DALRULE_DISABLEVARIBRIGHTBYDEFAULT` in `DelReg` (never setting `PP_VariBrightFeatureEnable=0`, which kills Van Gogh's **DMUB ABM v2.4** hardware backlight controller). Toggle Vari-Bright **only** via Adrenalin Software Display settings if desired.
 
+### Reversible Max-FPS Gaming Preset (`Invoke-DeckAmd.ps1 perf-profile`)
+`src/Set-PerformanceProfile.ps1` applies verified, zero-risk Adrenalin + Windows 11 free FPS wins with an automatic pre-change snapshot so `-Action Reset` restores your exact prior values:
+
+```powershell
+# Inspect current vs. recommended values (no Admin required)
+.\Invoke-DeckAmd.ps1 perf-profile -Action Status
+
+# Apply Max-FPS preset (default 16x tessellation cap; use -Tessellation 8 for heavier cap or App to leave app-controlled)
+.\Invoke-DeckAmd.ps1 perf-profile -Action Apply
+
+# Revert cleanly to pre-change snapshot at any time
+.\Invoke-DeckAmd.ps1 perf-profile -Action Reset
+```
+
+- **Exact `0000\UMD` `REG_BINARY` Encoding (UTF-16LE without trailing null):**
+  - `TFQ = '2'` (`32 00` — Texture Filtering Quality: Performance)
+  - `SurfaceFormatReplacements = '1'` (`31 00` — Surface Format Optimization: Enabled)
+  - `Tessellation_OPTION = '2'` (`32 00` — Override) + `Tessellation = '16'` (`31 00 36 00`) or `'8'` (`38 00`)
+  - `ShaderCache = '2'` (`32 00` — Always On), `FsrOverride = '1'` (`31 00` — FSR 3.1 → FSR 4.1 upgrade), `AntiStuttering = '1'` (`31 00`)
+- **KMD & Windows 11 Tweaks:** Enables Anti-Lag (`KMD_DeLagEnabled = 1`, opt-out `-DisableAntiLag`), clears `KMD_ChillEnabled = 0` & leftover `DalLogMask_Display Connectivity` trace logging, resets stale `HKCU\Software\AMD\CN\WizardProfile` to `PROFILE_DEFAULT`, disables `GameDVR` background capture hooks (`GameDVR_Enabled = 0`, `AppCaptureEnabled = 0`), and enables Windows `Game Mode` (`AutoGameModeEnabled = 1`).
+- **Backlight Safety Guarantee:** Never modifies `DalBr3SdrSupport = 2` or `PP_VariBrightFeatureEnable` (DMUB ABM v2.4 & `DeckLux` remain 100% intact).
+
 ---
 
 ## 2. High-Value Complementary Windows Ecosystem Tools
+
+### Per-Game Single-Player Boost Helper (`Invoke-DeckAmd.ps1 game-boost`)
+`src/Install-GameBoost.ps1` downloads official upstream releases on demand (zero binaries in Git), auto-detects `x64`/`x86`, backs up any overwritten files into `.deck-amd-boost-backup\`, and uninstalls cleanly in one command:
+
+```powershell
+# DX9/DX11 stutter elimination via Ph42oN/dxvk-gplasync (writes optimal dxvk.conf automatically)
+.\Invoke-DeckAmd.ps1 game-boost -GameDir "C:\Games\MySinglePlayerGame" -Tool dxvk-gplasync -Action Install
+
+# Upstream mainline DXVK (uses VK_EXT_graphics_pipeline_library on our Vulkan 1.4.315 driver)
+.\Invoke-DeckAmd.ps1 game-boost -GameDir "C:\Games\MySinglePlayerGame" -Tool dxvk -Action Install
+
+# OptiScaler v0.9.5+ (injects FSR 4.1 INT8 / FSR-FG into DLSS/XeSS/FSR2/3 titles; switch -ProxyDll winmm.dll if dxgi.dll conflicts)
+.\Invoke-DeckAmd.ps1 game-boost -GameDir "C:\Games\MySinglePlayerGame" -Tool optiscaler -Action Install
+
+# Check status or cleanly remove and restore any backed-up files
+.\Invoke-DeckAmd.ps1 game-boost -GameDir "C:\Games\MySinglePlayerGame" -Action Status
+.\Invoke-DeckAmd.ps1 game-boost -GameDir "C:\Games\MySinglePlayerGame" -Action Uninstall
+```
+
+- **STRICT SINGLE-PLAYER-ONLY WARNING:** `Install-GameBoost.ps1` includes a fail-closed anti-cheat guard (scanning for EasyAntiCheat, BattlEye, Vanguard, FACEIT, Ricochet, GameGuard, XignCode, nProtect, and EA Anti-Cheat) and refuses to deploy wrapper DLLs unless `-Force` is passed. **Never inject DXVK, OptiScaler, or Special K into multiplayer anti-cheat titles.**
 
 ### Windows 11 Auto Color Management (ACM) on Wide-Gamut OLED (`VLV3003`)
 - Live EDID inspection confirms `VLV3003`'s primaries (`R 0.6797/0.3193`, `G 0.2373/0.7227`, `B 0.1377/0.0498`) exceed full **DCI-P3**, and Windows 11 natively reports `advancedColorSupported = True`.
@@ -59,15 +101,18 @@ Verified across both 64-bit (`x64`) and 32-bit (`x86`) probes with zero WARP/sof
   - Toggle **"Automatically manage color for apps" (ACM) ON** to clamp desktop apps and browsers to accurate sRGB (fixing neon SDR oversaturation).
   - Toggle **ACM OFF** if you prefer raw unmanaged wide-gamut OLED pop in SDR games (or install a calibrated Samsung OLED `.icc` via `colorcpl`).
 
-### DXVK-GPLAsync & Special K (Single-Player DX9 / DX11 Boost)
-- **DXVK-GPLAsync:** Translates older DX9/DX11 titles onto our modern **Vulkan `1.4.315`** driver with asynchronous Graphics Pipeline Library compilation (`dxvk.enableAsync = true`, `dxvk.gplAsyncCache = true`), frequently eliminating shader stutter and improving 1% lows on RDNA 2.
-- **Special K:** Provides elite frame pacing, latent sync, and 16-bit scRGB **HDR Retrofitting** for SDR games when docked to an external HDR monitor/TV.
-- *(Single-player only — never inject DXVK or Special K into anti-cheat titles.)*
+### Special K (Single-Player Frame Pacing & External HDR)
+- **Special K** provides elite frame pacing, latent sync, and 16-bit scRGB **HDR Retrofitting** for SDR games when docked to an external HDR monitor/TV (single-player only).
 
-### Complementary BIOS / SMU Tuning (`Smokeless_UMAF` / `SREP` / `RyzenAdj`)
-- **TDP / Clocks / Fan Control in Windows:** Use **Steam Deck Tools**, **Handheld Companion**, or **RyzenAdj** (direct SMU mailbox control).
-- **BIOS Undervolt & Overclock (Steam Deck OLED `Galileo`, BIOS `F7G0112`):**
-  - Community-verified sweet spot via `Smokeless_UMAF` / `SREP` / `jupiter-bios-unlock` (always back up your BIOS first!): **CPU/GPU/SoC Undervolt `-20` to `-50 mV`**, **TDP `18–20W`**, **GPU Clock `1800 MHz`** (up to `2000 MHz` silicon-lottery; keep APU `<85°C`), and **4 GB UMA VRAM**.
+### Stability-First Undervolting (Valve Stock OLED BIOS) & SMU Tuning
+- **Recommended First Step — Valve's Built-In Official BIOS Undervolt (OS-Independent & Safe):**
+  1. Perform a full shutdown, then hold **Volume Up (`+`) + Power** until you hear the chime.
+  2. Navigate to **Setup Utility → Advanced Settings → CPU / GPU / SoC Voltage Offset** (Valve caps offsets safely at `0` to `-50 mV`).
+  3. **Stability-First Approach:** Start conservatively at **`-20 mV`** across CPU, GPU, and SoC, and test heavy games for stability before stepping to **`-30 mV`** (freeing thermal/power headroom inside the 15W envelope for higher sustained clocks!).
+  4. **Hardware CMOS Reset (if unstable or no-POST):** Hold **Volume Down (`-`) + `...` (Quick Access) + Power** simultaneously until the power LED blinks or the Steam logo appears — resets offsets cleanly back to `0 mV`.
+- **TDP / Clocks / Fan Control in Windows:** Use **Handheld Companion**, **Steam Deck Tools**, or **RyzenAdj** (direct SMU mailbox control).
+- **Advanced BIOS OC (`Smokeless_UMAF` / `SREP`, BIOS `F7G0112`):**
+  - Community-verified sweet spot (always back up BIOS first!): **TDP `18–20W`**, **GPU Clock `1800 MHz`** (up to `2000 MHz` silicon-lottery; keep APU `<85°C`), and **4 GB UMA VRAM**.
   - **Caution on LPDDR5 Overclocking (`6400 → 6800–7200 MT/s`):** Carries high risk of failed memory training requiring a physical battery disconnect / CMOS reset to recover.
 
 ---

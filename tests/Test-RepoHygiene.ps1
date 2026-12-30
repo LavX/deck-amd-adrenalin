@@ -91,6 +91,8 @@ $requiredFiles = @(
     'src/Patch-VanGoghCompute.ps1',
     'src/Sync-Sidecars.ps1',
     'src/Set-WuDriverLock.ps1',
+    'src/Set-PerformanceProfile.ps1',
+    'src/Install-GameBoost.ps1',
     'recipes/26.12.1.json',
     'docs/ARCHITECTURE.md',
     'docs/FEATURES.md',
