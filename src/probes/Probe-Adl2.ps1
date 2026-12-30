@@ -2,14 +2,18 @@
 <#
 .SYNOPSIS
     Pure PowerShell 5.1 + inline C# P/Invoke probe for AMD Display Library (atiadlxx.dll),
-    OpenCL (OpenCL.dll), Video Super Resolution (VideoUpscale), and WHQL sidecar PnP bindings.
+    OpenCL (OpenCL.dll), AMD HIP 6 (amdhip64_6.dll), Video Super Resolution (ADL2_MMD_Features_Caps),
+    and WHQL sidecar PnP bindings.
 .DESCRIPTION
     Zero external dependencies (no Python required). Queries:
       - Live ADL2 adapter info, graphics versions, platform type, display caps (FreeSync, RSR),
-        and Adrenalin feature gates (FSR 4.1 MLSR, Enhanced Sync / TurboSync, AFMF 2.1, RSR,
-        ReLive DVR, Anti-Lag, RIS, Chill, Boost, Overdrive Caps, Smart Access Memory, ProVSR).
+        Adrenalin feature gates (FSR 4.1 MLSR, Enhanced Sync / TurboSync, AFMF 2.1, RSR,
+        ReLive DVR, Anti-Lag, RIS, Chill, Boost, Overdrive Caps, Smart Access Memory, ProVSR),
+        and ADL2_MMD_Features_Caps (VideoUpScale / SuperResolution consumer VSR support bits).
       - Live OpenCL platform & GPU device probe via OpenCL.dll (gracefully handles missing DLL
         or CL_PLATFORM_NOT_FOUND_KHR -1001 without throwing).
+      - Live AMD HIP 6 GPU device probe via amdhip64_6.dll (hipGetDeviceCount + device name +
+        gcnArchName; gracefully handles missing DLL or hipErrorNoDevice 100 without throwing).
       - Active Display class registry VideoUpscale (VSR) and Vari-Bright policy snapshot.
       - Live PnP software component binding snapshot for WHQL sidecars (SWC\AMDOCL*,
         SWC\AMDFDANS*, SWC\AMDWIN*, SWC\AMDFENDR*, SWC\AMDXE*).
@@ -237,6 +241,175 @@ namespace DeckAmdAdrenalinV2
         }
     }
 
+    public static class HipNative
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr LoadLibrary(string lpFileName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool FreeLibrary(IntPtr hModule);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int FnHipGetDeviceCount(out int count);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int FnHipDeviceGetName(IntPtr nameBuf, int len, int device);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int FnHipGetDeviceProperties(IntPtr propBuf, int device);
+
+        private static T GetProc<T>(IntPtr hMod, string name) where T : class
+        {
+            IntPtr p = GetProcAddress(hMod, name);
+            if (p == IntPtr.Zero) return null;
+            return Marshal.GetDelegateForFunctionPointer(p, typeof(T)) as T;
+        }
+
+        private static string DecodeNullTerminatedAscii(byte[] buf, int offset, int maxLen)
+        {
+            if (buf == null || offset >= buf.Length) return string.Empty;
+            int end = Math.Min(buf.Length, offset + maxLen);
+            int len = 0;
+            while (offset + len < end && buf[offset + len] != 0) len++;
+            return Encoding.ASCII.GetString(buf, offset, len).Trim();
+        }
+
+        private static string FindGcnArchName(byte[] propBuf)
+        {
+            if (propBuf == null || propBuf.Length < 8) return string.Empty;
+            for (int i = 0; i <= propBuf.Length - 6; i++)
+            {
+                if (propBuf[i] == (byte)'g' && propBuf[i + 1] == (byte)'f' && propBuf[i + 2] == (byte)'x'
+                    && propBuf[i + 3] >= (byte)'0' && propBuf[i + 3] <= (byte)'9')
+                {
+                    if (i > 0 && propBuf[i - 1] != 0) continue;
+                    string cand = DecodeNullTerminatedAscii(propBuf, i, 64);
+                    if (cand.Length >= 6 && cand.Length <= 32)
+                    {
+                        bool ok = true;
+                        for (int c = 0; c < cand.Length; c++)
+                        {
+                            char ch = cand[c];
+                            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ':' || ch == '-' || ch == '+' || ch == '_'))
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) return cand;
+                    }
+                }
+            }
+            return string.Empty;
+        }
+
+        public static Dictionary<string, object> ProbeHip()
+        {
+            var res = new Dictionary<string, object>();
+            res["available"] = false;
+            res["dll_loaded"] = false;
+            res["error_code"] = 0;
+            res["device_count"] = 0;
+            res["device_name"] = string.Empty;
+            res["gcn_arch_name"] = string.Empty;
+
+            string dllPath = Environment.ExpandEnvironmentVariables(@"%SystemRoot%\System32\amdhip64_6.dll");
+            IntPtr hMod = LoadLibrary(dllPath);
+            if (hMod == IntPtr.Zero) hMod = LoadLibrary("amdhip64_6.dll");
+            if (hMod == IntPtr.Zero)
+            {
+                res["error_code"] = -1;
+                res["error"] = "amdhip64_6.dll not found";
+                return res;
+            }
+            res["dll_loaded"] = true;
+
+            try
+            {
+                var fnCount = GetProc<FnHipGetDeviceCount>(hMod, "hipGetDeviceCount");
+                if (fnCount == null)
+                {
+                    res["error_code"] = -2;
+                    res["error"] = "hipGetDeviceCount export missing";
+                    return res;
+                }
+
+                int devCount = 0;
+                int rc = fnCount(out devCount);
+                res["error_code"] = rc;
+                res["device_count"] = devCount;
+                if (rc != 0 || devCount <= 0)
+                {
+                    return res;
+                }
+
+                var fnName = GetProc<FnHipDeviceGetName>(hMod, "hipDeviceGetName");
+                if (fnName != null)
+                {
+                    IntPtr nameBuf = Marshal.AllocHGlobal(256);
+                    try
+                    {
+                        byte[] zeros = new byte[256];
+                        Marshal.Copy(zeros, 0, nameBuf, 256);
+                        if (fnName(nameBuf, 256, 0) == 0)
+                        {
+                            byte[] raw = new byte[256];
+                            Marshal.Copy(nameBuf, raw, 0, 256);
+                            res["device_name"] = DecodeNullTerminatedAscii(raw, 0, 256);
+                        }
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(nameBuf);
+                    }
+                }
+
+                var fnProp = GetProc<FnHipGetDeviceProperties>(hMod, "hipGetDevicePropertiesR0600");
+                if (fnProp == null) fnProp = GetProc<FnHipGetDeviceProperties>(hMod, "hipGetDeviceProperties");
+                if (fnProp != null)
+                {
+                    IntPtr propBuf = Marshal.AllocHGlobal(4096);
+                    try
+                    {
+                        byte[] zeros = new byte[4096];
+                        Marshal.Copy(zeros, 0, propBuf, 4096);
+                        if (fnProp(propBuf, 0) == 0)
+                        {
+                            byte[] raw = new byte[4096];
+                            Marshal.Copy(propBuf, raw, 0, 4096);
+                            if (string.IsNullOrEmpty((string)res["device_name"]))
+                            {
+                                res["device_name"] = DecodeNullTerminatedAscii(raw, 0, 256);
+                            }
+                            res["gcn_arch_name"] = FindGcnArchName(raw);
+                        }
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(propBuf);
+                    }
+                }
+
+                res["available"] = true;
+            }
+            catch (Exception ex)
+            {
+                res["error_code"] = -99;
+                res["error"] = ex.Message;
+            }
+            finally
+            {
+                FreeLibrary(hMod);
+            }
+
+            return res;
+        }
+    }
+
     public static class Adl2Native
     {
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -287,6 +460,9 @@ namespace DeckAmdAdrenalinV2
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int FnDisplayInfoGet(IntPtr context, int adapterIndex, out int numDisplays, out IntPtr displayInfoArray, int forceDetect);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int FnMmdFeaturesCaps(IntPtr context, int adapterIndex, out IntPtr pCaps, out int numCaps);
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
         private struct AdapterInfo
@@ -532,6 +708,7 @@ namespace DeckAmdAdrenalinV2
             result["displays"] = displays;
             result["features"] = features;
             result["opencl"] = OpenClNative.ProbeOpenCl();
+            result["hip"] = HipNative.ProbeHip();
 
             string dllPath = Environment.ExpandEnvironmentVariables(@"%SystemRoot%\System32\atiadlxx.dll");
             IntPtr hMod = LoadLibrary(dllPath);
@@ -738,6 +915,46 @@ namespace DeckAmdAdrenalinV2
                         }
                     }
 
+                    int mmdRc = -1;
+                    int videoUpscaleVsr = -1;
+                    int superResMmd = -1;
+                    var mmdFeatures = new List<Dictionary<string, object>>();
+                    var fnMmdCaps = GetProc<FnMmdFeaturesCaps>(hMod, "ADL2_MMD_Features_Caps");
+                    if (fnMmdCaps != null)
+                    {
+                        IntPtr mmdPtr = IntPtr.Zero;
+                        int mmdCount = 0;
+                        mmdRc = fnMmdCaps(ctx, idx, out mmdPtr, out mmdCount);
+                        if (mmdRc == 0 && mmdPtr != IntPtr.Zero && mmdCount > 0 && mmdCount <= 256)
+                        {
+                            const int MmdStride = 0x5C;
+                            byte[] mmdRaw = new byte[mmdCount * MmdStride];
+                            Marshal.Copy(mmdPtr, mmdRaw, 0, mmdRaw.Length);
+                            for (int m = 0; m < mmdCount; m++)
+                            {
+                                int baseOff = m * MmdStride;
+                                string fname = DecodeNullTerminatedAscii(mmdRaw, baseOff, 32);
+                                uint capFlags = BitConverter.ToUInt32(mmdRaw, baseOff + 32);
+                                int supBit = (int)(capFlags & 1u);
+                                var mrec = new Dictionary<string, object>();
+                                mrec["name"] = fname;
+                                mrec["cap_flags"] = string.Format("0x{0:x}", capFlags);
+                                mrec["supported"] = supBit;
+                                mmdFeatures.Add(mrec);
+                                if (string.Equals(fname, "VideoUpScale", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    videoUpscaleVsr = supBit;
+                                }
+                                else if (string.Equals(fname, "SuperResolution", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    superResMmd = supBit;
+                                }
+                            }
+                        }
+                    }
+                    result["mmd_features_rc"] = mmdRc;
+                    result["mmd_features"] = mmdFeatures;
+
                     int mlsr = ReadFirstInt(features, "ADL2_DriverMLSRSupport_Get");
                     int turbo = ReadFirstInt(features, "ADL2_TurboSyncSupport_Get");
                     int afmf = ReadFirstInt(features, "ADL2_DriverFrameGenerationSupport_Get");
@@ -748,6 +965,8 @@ namespace DeckAmdAdrenalinV2
                     features["AFMF"] = afmf;
                     features["RSR"] = rsr;
                     features["DVR_ReLive"] = dvr;
+                    features["VideoUpScale_VSR"] = videoUpscaleVsr;
+                    features["SuperResolution_MMD"] = superResMmd;
 
                     var summary = new Dictionary<string, object>();
                     summary["MLSR_FSR4"] = mlsr;
@@ -755,6 +974,9 @@ namespace DeckAmdAdrenalinV2
                     summary["AFMF"] = afmf;
                     summary["RSR"] = rsr;
                     summary["DVR_ReLive"] = dvr;
+                    summary["VideoUpScale_VSR"] = videoUpscaleVsr;
+                    summary["SuperResolution_MMD"] = superResMmd;
+                    summary["MmdFeaturesRc"] = mmdRc;
                     summary["AntiLagRc"] = ReadRc(features, "ADL2_DELAG_Settings_Get");
                     summary["RisRc"] = ReadRc(features, "ADL2_RIS_Settings_Get");
                     summary["ChillRc"] = ReadRc(features, "ADL2_CHILL_SettingsX2_Get");

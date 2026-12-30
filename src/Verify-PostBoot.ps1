@@ -126,7 +126,7 @@ $kUmd = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$baseSubKey\UMD")
 $kDxc = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$baseSubKey\UMD\DXC")
 try {
     if ($kBase) {
-        foreach ($n in @('RadeonSoftwareVersion','ReleaseVersion','KMD_ForceScatterGather','KMD_EnableTtl','KMD_TurboSyncControl','EnableUlps','DisableFBCSupport','PP_GfxOffControl','DalDisableHDCP','KMD_ChillEnabled','PP_VariBrightFeatureEnable','DALRULE_DISABLEVARIBRIGHTBYDEFAULT','KMD_VideoUpscaleSupport','OpenCLDriverName')) {
+        foreach ($n in @('RadeonSoftwareVersion','ReleaseVersion','KMD_ForceScatterGather','KMD_EnableTtl','KMD_TurboSyncControl','EnableUlps','DisableFBCSupport','PP_GfxOffControl','DalDisableHDCP','DalBr3SdrSupport','KMD_ChillEnabled','PP_VariBrightFeatureEnable','DALRULE_DISABLEVARIBRIGHTBYDEFAULT','KMD_VideoUpscaleSupport','OpenCLDriverName')) {
             $report.Registry[$n] = $kBase.GetValue($n)
         }
     }
@@ -147,16 +147,55 @@ Check ($null -ne $report.Registry['KMD_ForceScatterGather'] -and [int]$report.Re
 Check ($null -ne $report.Registry['KMD_EnableTtl'] -and [int]$report.Registry['KMD_EnableTtl'] -eq 1) 'KMD_EnableTtl missing or != 1'
 Check ($null -ne $report.Registry['KMD_TurboSyncControl'] -and [int]$report.Registry['KMD_TurboSyncControl'] -eq 2) 'KMD_TurboSyncControl missing or != 2'
 Check ($null -ne $report.Registry['EnableUlps'] -and [int]$report.Registry['EnableUlps'] -eq 0) 'EnableUlps missing or != 0'
+Check ($null -ne $report.Registry['DalBr3SdrSupport'] -and [int]$report.Registry['DalBr3SdrSupport'] -eq 2) 'DalBr3SdrSupport missing or != 2 (required for Windows Brightness3 / eDP AUX nits OLED backlight & DeckLux)'
 Check ($report.Registry['UMD_ShaderCache'] -eq '32 00') "UMD\ShaderCache is '$($report.Registry['UMD_ShaderCache'])' (expected '32 00')"
 Check ([string]$report.Registry['UMD_DXC_AllowDelag'] -eq '1') 'UMD\DXC\AllowDelag != 1'
 
-# Validate Vari-Bright auto-off when present or when verifying a v1.1.0+ manifest
-$isV11Manifest = ($null -ne $manifest -and ($manifest.PSObject.Properties.Name -contains 'VsrUnlockEnabled'))
-if ($isV11Manifest -or $null -ne $report.Registry['PP_VariBrightFeatureEnable']) {
-    Check ($null -ne $report.Registry['PP_VariBrightFeatureEnable'] -and [int]$report.Registry['PP_VariBrightFeatureEnable'] -eq 0) "PP_VariBrightFeatureEnable is '$($report.Registry['PP_VariBrightFeatureEnable'])' (expected 0)"
+# Safety assertion: NEVER allow PP_VariBrightFeatureEnable=0 (kills DMUB ABM v2.4 OLED backlight & DeckLux!)
+if ($null -ne $report.Registry['PP_VariBrightFeatureEnable']) {
+    Check ([int]$report.Registry['PP_VariBrightFeatureEnable'] -ne 0) 'PP_VariBrightFeatureEnable is 0 (disables DMUB ABM v2.4 OLED backlight control & breaks brightness/DeckLux; remove this key!)'
 }
-if ($isV11Manifest -or $null -ne $report.Registry['DALRULE_DISABLEVARIBRIGHTBYDEFAULT']) {
-    Check ($null -ne $report.Registry['DALRULE_DISABLEVARIBRIGHTBYDEFAULT'] -and [int]$report.Registry['DALRULE_DISABLEVARIBRIGHTBYDEFAULT'] -eq 1) "DALRULE_DISABLEVARIBRIGHTBYDEFAULT is '$($report.Registry['DALRULE_DISABLEVARIBRIGHTBYDEFAULT'])' (expected 1)"
+
+# Read-only WmiMonitorBrightness + Windows Brightness3 ({db524086-ba90-4e1e-be42-894e94ecf289}\brightness) check
+$br3Enabled = $false
+$br3Path = $null
+try {
+    $pnpBr3 = @(& pnputil.exe /enum-interfaces /class '{db524086-ba90-4e1e-be42-894e94ecf289}' /enabled 2>&1 | ForEach-Object { "$_" })
+    foreach ($ln in $pnpBr3) {
+        if ($ln -match '(?i)(\\\\\?\\DISPLAY#[^\s]+#\{db524086-ba90-4e1e-be42-894e94ecf289\}\\brightness)') {
+            $br3Enabled = $true
+            $br3Path = $Matches[1]
+            break
+        }
+    }
+} catch {}
+
+try {
+    $wmiBr = @(Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1)
+    if ($wmiBr.Count -eq 1) {
+        $report['Brightness'] = [ordered]@{
+            InstanceName           = [string]$wmiBr[0].InstanceName
+            Active                 = [bool]$wmiBr[0].Active
+            CurrentBrightness      = [int]$wmiBr[0].CurrentBrightness
+            Levels                 = [int]$wmiBr[0].Levels
+            Brightness3Enabled     = $br3Enabled
+            Brightness3InterfacePath = $br3Path
+        }
+        Check ([int]$wmiBr[0].Levels -gt 0) "WmiMonitorBrightness reported Levels=$($wmiBr[0].Levels) (expected > 0)"
+        if ($gpu.Sku -eq 'Oled') {
+            Check $br3Enabled 'Windows Brightness3 interface ({db524086-ba90-4e1e-be42-894e94ecf289}\brightness) is not Enabled on Steam Deck OLED (ensure DalBr3SdrSupport=2 and perform a full cold shutdown)'
+        }
+    } else {
+        $report['Brightness'] = [ordered]@{
+            InstanceName = $null; Active = $false; CurrentBrightness = $null; Levels = 0
+            Brightness3Enabled = $br3Enabled; Brightness3InterfacePath = $br3Path
+        }
+    }
+} catch {
+    $report['Brightness'] = [ordered]@{
+        InstanceName = $null; Active = $false; CurrentBrightness = $null; Levels = 0
+        Brightness3Enabled = $br3Enabled; Brightness3InterfacePath = $br3Path; Note = $_.Exception.Message
+    }
 }
 
 # 5. 10/10 Graphics API Matrix (x64 & x86 D3D9/D3D11/D3D12/Vulkan/OpenGL)
@@ -210,8 +249,11 @@ if (Test-Path -LiteralPath $adlProbe -PathType Leaf) {
     if ($adlObj.PSObject.Properties.Name -contains 'opencl' -and $adlObj.opencl) {
         $report['OpenCl'] = $adlObj.opencl
         if (-not [bool]$adlObj.opencl.available) {
-            Write-Warning 'OpenCL platform not active yet. Run ".\Invoke-DeckAmd.ps1 bind-sidecars" (or .\tools\Sync-Sidecars.ps1) as Admin to bind WHQL AMDOCL + AMDFDANS.'
+            Write-Warning 'OpenCL GPU device not active yet. Run ".\Invoke-DeckAmd.ps1 bind-sidecars" (or .\tools\Sync-Sidecars.ps1) as Admin to bind patched AMDOCL + WHQL AMDFDANS.'
         }
+    }
+    if ($adlObj.PSObject.Properties.Name -contains 'hip' -and $adlObj.hip) {
+        $report['Hip'] = $adlObj.hip
     }
     if ($adlObj.PSObject.Properties.Name -contains 'sidecars' -and $adlObj.sidecars) {
         $report['Sidecars'] = $adlObj.sidecars
@@ -256,12 +298,23 @@ Write-Host "  Driver : $($report.Device.DriverVersion) ($($report.Device.Publish
 if ($report.DisplayMode) {
     Write-Host "  Mode   : $($report.DisplayMode.Width)x$($report.DisplayMode.Height)@$($report.DisplayMode.RefreshRateHz)Hz"
 }
+if ($report.Contains('Brightness') -and $report['Brightness']) {
+    Write-Host "  Panel  : Brightness Active=$($report['Brightness'].Active) | Levels=$($report['Brightness'].Levels) | Current=$($report['Brightness'].CurrentBrightness)% | Br3=$($report['Brightness'].Brightness3Enabled)"
+}
 Write-Host "  3D APIs: $(@($gfxResults | Where-Object { $_.Success }).Count) / $($gfxResults.Count) PASS"
 if ($report.VideoCaps) {
     Write-Host "  VCN3   : $($report.VideoCaps.DecoderProfileCount) DXVA profiles | AMF AVC=$($report.VideoCaps.AvcEncodeInitOk) HEVC=$($report.VideoCaps.HevcEncodeInitOk)"
 }
+if ($report.Contains('Adl2') -and $report['Adl2'] -and $report['Adl2'].PSObject.Properties.Name -contains 'summary' -and $report['Adl2'].summary) {
+    $sNode = $report['Adl2'].summary
+    $vsrVal = if ($sNode.PSObject.Properties.Name -contains 'VideoUpScale_VSR') { $sNode.VideoUpScale_VSR } else { 'n/a' }
+    Write-Host "  Unlocks: FSR4=$($sNode.MLSR_FSR4) | AFMF=$($sNode.AFMF) | EnhancedSync=$($sNode.TurboSync_EnhancedSync) | RSR=$($sNode.RSR) | VSR=$vsrVal"
+}
 if ($report.Contains('OpenCl') -and $report['OpenCl']) {
-    Write-Host "  OpenCL : Available=$($report['OpenCl'].available) ($($report['OpenCl'].device_name))"
+    Write-Host "  OpenCL : Available=$($report['OpenCl'].available) ($($report['OpenCl'].device_name), CUs=$($report['OpenCl'].compute_units))"
+}
+if ($report.Contains('Hip') -and $report['Hip']) {
+    Write-Host "  HIP 6  : Available=$($report['Hip'].available) ($($report['Hip'].device_name) / $($report['Hip'].gcn_arch_name))"
 }
 Write-Host "  Events : $($report.EventLogErrorsSinceBoot) Display/TDR errors since boot"
 if ($failures.Count -gt 0) {

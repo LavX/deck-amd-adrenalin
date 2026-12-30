@@ -7,7 +7,7 @@
     Auto-discovers DriverVer, CatalogFile, B0xxxxx payload folder, KMD service name, ReleaseVersion,
     RadeonSoftwareVersion, and amdwin sidecar INF directly from the extracted official AMD INF.
     Injects a clean, self-contained [ati2mtag_VanGogh] + [ati2mtag_VanGogh_SoftwareDeviceSettings]
-    policy with all verified Steam Deck stability fixes, Vari-Bright auto-off, and feature unlocks.
+    policy with all verified Steam Deck stability fixes, ABM v2.4 backlight preservation, and unlocks.
 #>
 [CmdletBinding()]
 param(
@@ -19,6 +19,8 @@ param(
 
     [ValidateSet('Oled', 'Lcd')]
     [string]$Sku = 'Oled',
+
+    [int]$DriverDateOffsetDays = 1,
 
     [string]$CatalogFileName = '',
     [string]$DisplayName = ''
@@ -78,8 +80,20 @@ foreach ($section in @(
     }
 }
 
-# 1. Replace CatalogFile with our local catalog name (keep exact official DriverVer)
+# 1. Replace CatalogFile with our local catalog name and optionally bump DriverVer date (+1 day by default)
+#    so equal-version toolkit upgrades (e.g. v1.0.0 -> v1.1.0 of 26.12.1) strictly outrank prior builds in PnP.
 Replace-LiteralExactly ([ref]$text) ("CatalogFile=$($src.OfficialCatalogName)") ("CatalogFile=$CatalogFileName") 1
+$effectiveDriverDate = $src.DriverDate
+if ($DriverDateOffsetDays -ne 0) {
+    $parsedDate = [DateTime]::ParseExact($src.DriverDate, 'MM/dd/yyyy', [Globalization.CultureInfo]::InvariantCulture)
+    $effectiveDriverDate = $parsedDate.AddDays($DriverDateOffsetDays).ToString('MM/dd/yyyy', [Globalization.CultureInfo]::InvariantCulture)
+    $drvVerRx = '(?im)^DriverVer\s*=\s*' + [regex]::Escape($src.DriverDate) + '\s*,\s*' + [regex]::Escape($src.DriverVersion) + '\b'
+    $drvMatches = [regex]::Matches($text, $drvVerRx)
+    if ($drvMatches.Count -ne 1) {
+        throw "Expected 1 DriverVer line matching '$($src.DriverDate), $($src.DriverVersion)', found $($drvMatches.Count)."
+    }
+    $text = [regex]::Replace($text, $drvVerRx, ("DriverVer={0}, {1}" -f $effectiveDriverDate, $src.DriverVersion), 1)
+}
 
 # 2. Restrict the primary Windows 10/11 model section strictly to the selected Steam Deck SKU
 $modelPattern = '(?ms)^\[ATI\.Mfg\.NTamd64\.10\.0\.1\.\.19044\]\r\n.*?(?=^;\r\n; General installation section)'
@@ -100,10 +114,11 @@ $text = [regex]::Replace($text, '(?im)^\s*CopyINF\s*=\s*amduw23e\.inf\s*\r?\n', 
 $text = [regex]::Replace($text, '(?im)^\s*CopyINF\s*=\s*\.\\amdafd\\amdafd\.inf\s*\r?\n', '')
 $text = [regex]::Replace($text, '(?im)^\s*CopyINF\s*=\s*\.\\amdpcibridge\\amdpcibridgeextension\.inf\s*\r?\n', '')
 
-# 4. Ensure KMD_TurboSyncControl and Vari-Bright auto-off keys are NOT deleted by [ati2mtag_RemoveDeviceSettings]
+# 4. Ensure KMD_TurboSyncControl and DalBr3SdrSupport are NOT deleted by [ati2mtag_RemoveDeviceSettings].
+#    CRITICAL: Keep PP_VariBrightFeatureEnable and DALRULE_DISABLEVARIBRIGHTBYDEFAULT in DelReg so upgrades
+#    clean any stale PP_VariBrightFeatureEnable=0 (which kills DMUB ABM v2.4 OLED backlight & DeckLux!).
 $text = [regex]::Replace($text, '(?im)^HKR,,KMD_TurboSyncControl\s*\r?\n', '')
-$text = [regex]::Replace($text, '(?im)^HKR,,PP_VariBrightFeatureEnable\s*\r?\n', '')
-$text = [regex]::Replace($text, '(?im)^HKR,,DALRULE_DISABLEVARIBRIGHTBYDEFAULT\s*\r?\n', '')
+$text = [regex]::Replace($text, '(?im)^HKR,,DalBr3SdrSupport\s*\r?\n', '')
 
 # 5. Self-contained Van Gogh / Steam Deck OLED hardware policy & feature unlock section
 #    Zero external OEM INF dependency: every setting below is explicitly authored for Deck OLED.
@@ -141,12 +156,17 @@ $vanGoghPolicy = @(
     'HKR,,LazyPreload,%REG_DWORD%,1'
     'HKR,MemoryManager,EnablePromotion,%REG_DWORD%,0'
     ''
-    '; --- Performance, Visual Accuracy & Feature Unlocks ---'
+    '; --- Performance, Display Brightness3 & Feature Unlocks ---'
     '; FSR 4.1 MLSR (KMD_InferenceScalingConfigAPU) and AFMF 2.1 (KMD_DirectCaptureFrameGenRatio)'
     '; are left at native 25.10.45.35+ defaults (both natively enabled for Van Gogh family 0x90).'
-    '; Vari-Bright auto-off prevents washed-out OLED gamma/contrast shifts on battery.'
-    'HKR,,PP_VariBrightFeatureEnable,%REG_DWORD%,0'
-    'HKR,,DALRULE_DISABLEVARIBRIGHTBYDEFAULT,%REG_DWORD%,1'
+    '; AMD 21045 changed DalBr3SdrSupport default 2 -> 0 and omitted Van Gogh from the Per-ASIC'
+    '; override table (0x1459DA550), disabling DXGK_BRIGHTNESS_INTERFACE_3 on SDR eDP panels.'
+    '; Setting DalBr3SdrSupport=2 restores Valve 11002''s exact default -> DalBrightnessDDI=3 +'
+    '; DalNitsBasedBrightness=1 ({db524086-ba90-4e1e-be42-894e94ecf289}\brightness) for native'
+    '; Steam Deck OLED (VLV3003 / ANX7530 U) eDP AUX nits backlight control & DeckLux ALS.'
+    '; CRITICAL: NEVER set PP_VariBrightFeatureEnable=0 on Steam Deck OLED (VLV3003 / ANX7530 U) -'
+    '; it disables AMD DMUB ABM v2.4 hardware backlight control and breaks Windows brightness & DeckLux!'
+    'HKR,,DalBr3SdrSupport,%REG_DWORD%,2'
     'HKR,,EnableUlps,%REG_DWORD%,0'
     'HKR,,KMD_TurboSyncControl,%REG_DWORD%,2'
     'HKR,UMD,ShaderCache,%REG_BINARY%,32,00'
@@ -239,7 +259,7 @@ Replace-LiteralExactly ([ref]$text) "[Strings]`r`n" ("[Strings]`r`n$stringId = `
 $headerBanner = @(
     ("; Generated by deck-amd-adrenalin (GPL-3.0) - Steam Deck {0} (Van Gogh / {1})" -f $Sku.ToUpperInvariant(), $hwidShort)
     ("; Source: AMD Adrenalin {0} ({1} / {2})" -f $src.RadeonSoftwareVersion, $src.DriverVersion, $payloadDir)
-    '; Unlocks: FSR 4.1 MLSR (native), AFMF 2.1 (native), AMD VSR, Enhanced Sync (TurboSync=2), Vari-Bright OFF, ULPS=0, ShaderCache=AlwaysOn'
+    '; Unlocks: FSR 4.1 MLSR (native), AFMF 2.1 (native), Enhanced Sync (TurboSync=2), OpenCL 2.1 + HIP 6, DalBr3SdrSupport=2 (OLED Br3/DeckLux), ULPS=0, ShaderCache=AlwaysOn (ABM v2.4 intact)'
 ) -join "`r`n"
 $text = $headerBanner + "`r`n" + $text
 
@@ -265,6 +285,7 @@ foreach ($req in @(
     ('"%{0}%" = ati2mtag_VanGogh, {1}' -f $stringId, $hwidExact),
     ('"%{0}%" = ati2mtag_VanGogh, {1}' -f $stringId, $hwidShort),
     ("CatalogFile=$CatalogFileName"),
+    ("DriverVer={0}, {1}" -f $effectiveDriverDate, $src.DriverVersion),
     ("ServiceBinary = %13%\{0}\amdkmdag.sys" -f $payloadDir),
     'HKR,,KMD_EnableTtl,%REG_DWORD%,1',
     'HKR,,KMD_ForceScatterGather,%REG_DWORD%,0',
@@ -273,12 +294,12 @@ foreach ($req in @(
     'HKR,,DisableFBCSupport,%REG_DWORD%,1',
     'HKR,,EnableVCNDPG,%REG_DWORD%,1',
     'HKR,,EnableswVcnFwLoading,%REG_DWORD%,0',
-    'HKR,,PP_VariBrightFeatureEnable,%REG_DWORD%,0',
-    'HKR,,DALRULE_DISABLEVARIBRIGHTBYDEFAULT,%REG_DWORD%,1',
+    'HKR,,DalBr3SdrSupport,%REG_DWORD%,2',
     'HKR,,EnableUlps,%REG_DWORD%,0',
     'HKR,,KMD_TurboSyncControl,%REG_DWORD%,2',
     'HKR,UMD,ShaderCache,%REG_BINARY%,32,00',
-    'HKR,"UMD\DXC",AllowDelag,%REG_SZ%,1'
+    'HKR,"UMD\DXC",AllowDelag,%REG_SZ%,1',
+    "HKR,,PP_VariBrightFeatureEnable`r`n"
 )) {
     if ($text.IndexOf($req, [StringComparison]::Ordinal) -lt 0) {
         throw "Generated INF is missing required line: $req"
@@ -288,8 +309,9 @@ foreach ($forbid in @(
     'CopyINF=amduw23e.inf',
     $forbidHwid,
     "HKR,,KMD_TurboSyncControl`r`n",
-    "HKR,,PP_VariBrightFeatureEnable`r`n",
-    "HKR,,DALRULE_DISABLEVARIBRIGHTBYDEFAULT`r`n"
+    "HKR,,DalBr3SdrSupport`r`n",
+    'HKR,,PP_VariBrightFeatureEnable,%REG_DWORD%,0',
+    'HKR,,DALRULE_DISABLEVARIBRIGHTBYDEFAULT,%REG_DWORD%,1'
 )) {
     if ($text.IndexOf($forbid, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
         throw "Generated INF contains forbidden content: $forbid"
@@ -309,7 +331,9 @@ if ($parent -and -not (Test-Path -LiteralPath $parent)) {
     HardwareIdShort = $hwidShort
     Bytes = (Get-Item -LiteralPath $OutputPath).Length
     Sha256 = Get-FileSha256 $OutputPath
-    DriverDate = $src.DriverDate
+    DriverDate = $effectiveDriverDate
+    SourceDriverDate = $src.DriverDate
+    DriverDateOffsetDays = $DriverDateOffsetDays
     DriverVersion = $src.DriverVersion
     RadeonSoftwareVersion = $src.RadeonSoftwareVersion
     ReleaseVersion = $src.ReleaseVersion

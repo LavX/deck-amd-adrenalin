@@ -162,23 +162,30 @@ jobs:
           Add-Content -Path $env:GITHUB_OUTPUT -Value "extracted_dir=$extractDir"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "display2_kmd=$kmdPath"
 
-      - name: Verify Display2 KMD patcher gate (OLED + LCD)
+      - name: Verify Display2 KMD & Compute patcher gates (OLED + LCD)
         if: steps.check.outputs.already_released != 'true' || inputs.force_rebuild == true
         env:
           TARGET_VERSION: ${{ steps.check.outputs.version }}
           DISPLAY2_KMD: ${{ steps.download.outputs.display2_kmd }}
+          EXTRACTED_DIR: ${{ steps.download.outputs.extracted_dir }}
           RECIPE_PATH: ${{ steps.check.outputs.recipe_path }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
 
+          $amdoclDir = Join-Path $env:EXTRACTED_DIR 'Packages\Drivers\Display2\WT6A_INF\amdocl'
+          if (-not (Test-Path -LiteralPath $amdoclDir -PathType Container)) {
+            throw "Expected Display2 amdocl directory missing: $amdoclDir"
+          }
+
           if ($env:TARGET_VERSION -eq '26.12.1') {
-            Write-Host "Running pinned 26.12.1 real-binary Recipe + Pattern equivalence gate (OLED + LCD)..."
+            Write-Host "Running pinned 26.12.1 real-binary Recipe + Pattern equivalence gates (KMD OLED/LCD + Compute OpenCL/HIP 6)..."
             powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-PatcherUnit.ps1 `
-              -ExtractedKmdPath $env:DISPLAY2_KMD
+              -ExtractedKmdPath $env:DISPLAY2_KMD `
+              -AmdocDir $amdoclDir
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            Write-Host "Running portable Pattern-mode verification gate (OLED + LCD) for Adrenalin $env:TARGET_VERSION..."
+            Write-Host "Running portable Pattern-mode KMD verification gate (OLED + LCD) for Adrenalin $env:TARGET_VERSION..."
             foreach ($sku in @('Oled', 'Lcd')) {
               $verifyDir = Join-Path $env:RUNNER_TEMP ("kmd-verify-" + $sku.ToLowerInvariant())
               if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force }
@@ -192,6 +199,17 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               Remove-Item -LiteralPath $verifyDir -Recurse -Force
             }
+            Write-Host "Running portable Pattern-mode Compute verification gate (OpenCL 2.1 + HIP 6 gfx1033)..."
+            $computeVerifyDir = Join-Path $env:RUNNER_TEMP 'compute-verify'
+            if (Test-Path -LiteralPath $computeVerifyDir) { Remove-Item -LiteralPath $computeVerifyDir -Recurse -Force }
+            New-Item -ItemType Directory -Path $computeVerifyDir -Force | Out-Null
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\src\Patch-VanGoghCompute.ps1 `
+              -SourceDir $amdoclDir `
+              -OutputDir $computeVerifyDir `
+              -Mode Pattern `
+              -DryRun
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item -LiteralPath $computeVerifyDir -Recurse -Force
           }
 
       - name: Build OLED, LCD, and companion UI release bundles
@@ -312,7 +330,7 @@ jobs:
           $uiMb   = [math]::Round((Get-Item -LiteralPath $finalUiZip).Length / 1MB, 1)
 
           $lcdSha = if ($lcdReceipt.PSObject.Properties['output'] -and $lcdReceipt.output.PSObject.Properties['sha256']) { [string]$lcdReceipt.output.sha256 } else { 'n/a' }
-          $lcdPatchCount = if ($lcdReceipt.PSObject.Properties['diff_summary'] -and $lcdReceipt.diff_summary.PSObject.Properties['patch_site_count']) { [string]$lcdReceipt.diff_summary.patch_site_count } else { '3' }
+          $lcdPatchCount = if ($lcdReceipt.PSObject.Properties['diff_summary'] -and $lcdReceipt.diff_summary.PSObject.Properties['patch_site_count']) { [string]$lcdReceipt.diff_summary.patch_site_count } else { '2' }
 
           $bt = [char]96
           $lcdSection = @(
@@ -323,9 +341,9 @@ jobs:
             ""
             "| Asset | Target | Size | Notes |"
             "|---|---|---|---|"
-            "| ${bt}$(Split-Path -Leaf $finalOledZip)${bt} | **Steam Deck OLED (${bt}DEV_1435${bt})** | $oledMb MB | 14 KMD patches (incl. AMD VSR) + Vari-Bright auto-off + 1-click ${bt}Install-Prepatched.ps1${bt} |"
-            "| ${bt}$(Split-Path -Leaf $finalLcdZip)${bt} | **Steam Deck LCD (${bt}DEV_163F${bt})** | $lcdMb MB | 3 KMD patches (AMDGCF + VCE SWIP-12 + AMD VSR; native ${bt}0x163F${bt} preserved) + Vari-Bright auto-off |"
-            "| ${bt}$(Split-Path -Leaf $finalUiZip)${bt} | **Companion Adrenalin UI + WHQL Sidecars** | $uiMb MB | Official ${bt}ccc2_install.exe${bt} + ${bt}Install-UiBundle.ps1${bt} (uncaps 90 Hz + binds OpenCL/HIP 6 & AMD AI Noise Suppression) |"
+            "| ${bt}$(Split-Path -Leaf $finalOledZip)${bt} | **Steam Deck OLED (${bt}DEV_1435${bt})** | $oledMb MB | 13 live-verified KMD patches + 9 ROCclr OpenCL 2.1 & HIP 6 (${bt}gfx1033${bt}) patches + ${bt}DalBr3SdrSupport=2${bt} native OLED Brightness3 / eDP AUX nits & ${bt}DeckLux${bt} fix (ABM v2.4 preserved) + 1-click ${bt}Install-Prepatched.ps1${bt} |"
+            "| ${bt}$(Split-Path -Leaf $finalLcdZip)${bt} | **Steam Deck LCD (${bt}DEV_163F${bt})** | $lcdMb MB | 2 live-verified KMD patches (AMDGCF + VCE SWIP-12; native ${bt}0x163F${bt} preserved) + 9 ROCclr OpenCL 2.1 & HIP 6 (${bt}gfx1033${bt}) patches |"
+            "| ${bt}$(Split-Path -Leaf $finalUiZip)${bt} | **Companion Adrenalin UI + Sidecar Binder** | $uiMb MB | Official ${bt}ccc2_install.exe${bt} + ${bt}Install-UiBundle.ps1${bt} (uncaps 90 Hz + binds OpenCL 2.1 / HIP 6 & WHQL AMD AI Noise Suppression) |"
             ""
             "### Steam Deck LCD (${bt}DEV_163F${bt}) Patch Attestation"
             "- **Patched KMD SHA-256 (unsigned):** ${bt}$lcdSha${bt}"

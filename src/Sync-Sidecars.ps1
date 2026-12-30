@@ -35,14 +35,35 @@ function Parse-InfDriverVer {
     $text = [IO.File]::ReadAllText($InfPath, [Text.Encoding]::ASCII)
     $m = [regex]::Match($text, '(?im)^DriverVer\s*=\s*(?<date>[^,\r\n]+)\s*,\s*(?<ver>[^\r\n;\s]+)')
     if (-not $m.Success) { return $null }
+    $dateStr = $m.Groups['date'].Value.Trim()
     $verStr = $m.Groups['ver'].Value.Trim()
-    $parsed = $null
-    try { $parsed = [Version]$verStr } catch {}
+    $parsedVer = $null
+    $parsedDate = [DateTime]::MinValue
+    try { $parsedVer = [Version]$verStr } catch {}
+    try { $parsedDate = [DateTime]::ParseExact($dateStr, 'MM/dd/yyyy', [Globalization.CultureInfo]::InvariantCulture) } catch {}
     return [ordered]@{
-        Date = $m.Groups['date'].Value.Trim()
+        Date = $dateStr
+        DateObj = $parsedDate
         VersionString = $verStr
-        Version = $parsed
+        Version = $parsedVer
     }
+}
+
+function Compare-DriverVersionAndDate {
+    param(
+        [Version]$CurVer,
+        [DateTime]$CurDate,
+        [Version]$TargetVer,
+        [DateTime]$TargetDate
+    )
+    if ($null -eq $CurVer -and $null -ne $TargetVer) { return -1 }
+    if ($null -ne $CurVer -and $null -ne $TargetVer) {
+        if ($CurVer -lt $TargetVer) { return -1 }
+        if ($CurVer -gt $TargetVer) { return 1 }
+    }
+    if ($CurDate -lt $TargetDate) { return -1 }
+    if ($CurDate -gt $TargetDate) { return 1 }
+    return 0
 }
 
 function Find-TargetSidecarInfs {
@@ -85,8 +106,10 @@ function Find-TargetSidecarInfs {
                 if ([string]$sig.Status -ne 'Valid') { continue }
                 $vInfo = Parse-InfDriverVer $infs[0].FullName
                 if ($null -eq $vInfo -or $null -eq $vInfo.Version) { continue }
-                if ($null -eq $best -or $vInfo.Version -gt $best.Ver.Version) {
-                    $best = @{ Inf = $infs[0].FullName; Ver = $vInfo }
+                $cmp = if ($null -eq $best) { -1 } else { Compare-DriverVersionAndDate -CurVer $best.Ver.Version -CurDate $best.Ver.DateObj -TargetVer $vInfo.Version -TargetDate $vInfo.DateObj }
+                $preferTie = ($cmp -eq 0 -and $dir.LastWriteTimeUtc -gt $best.WriteTime)
+                if ($cmp -lt 0 -or $preferTie) {
+                    $best = @{ Inf = $infs[0].FullName; Ver = $vInfo; WriteTime = $dir.LastWriteTimeUtc }
                 }
             }
             if ($null -ne $best) {
@@ -100,6 +123,8 @@ function Find-TargetSidecarInfs {
             SwcPrefix = $d.SwcPrefix
             TargetInfPath = $chosenInf
             TargetVersion = if ($chosenVer) { $chosenVer.VersionString } else { $null }
+            TargetDate = if ($chosenVer) { $chosenVer.Date } else { $null }
+            TargetDateObj = if ($chosenVer) { $chosenVer.DateObj } else { [DateTime]::MinValue }
             TargetVersionObj = if ($chosenVer) { $chosenVer.Version } else { $null }
         }
     }
@@ -115,10 +140,14 @@ function Get-LiveSidecarDeviceSnapshot {
         try { $hwids = @((Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction Stop).Data) } catch {}
         $matched = @($hwids | Where-Object { $_ -like "$SwcPrefix*" })
         if ($matched.Count -gt 0) {
-            $inf = $null; $ver = $null; $drvKey = $null
+            $inf = $null; $ver = $null; $drvKey = $null; $drvDateObj = [DateTime]::MinValue
             try { $inf = [string](Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction Stop).Data } catch {}
             try { $ver = [string](Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction Stop).Data } catch {}
             try { $drvKey = [string](Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_Driver' -ErrorAction Stop).Data } catch {}
+            try {
+                $dt = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_DriverDate' -ErrorAction Stop).Data
+                if ($dt -is [DateTime]) { $drvDateObj = $dt.Date }
+            } catch {}
             $storePath = $null
             if ($drvKey) {
                 $storePath = Get-RegValueSafe -Path ("HKLM:\SYSTEM\CurrentControlSet\Control\Class\$drvKey") -Name 'DriverStorePath'
@@ -130,6 +159,8 @@ function Get-LiveSidecarDeviceSnapshot {
                 HardwareId = [string]$matched[0]
                 InfPath = $inf
                 DriverVersion = $ver
+                DriverDate = if ($drvDateObj -gt [DateTime]::MinValue) { $drvDateObj.ToString('MM/dd/yyyy', [Globalization.CultureInfo]::InvariantCulture) } else { $null }
+                DriverDateObj = $drvDateObj
                 DriverStorePath = $storePath
             }
         }
@@ -140,7 +171,7 @@ function Get-LiveSidecarDeviceSnapshot {
 function Test-OpenClPlatformCount {
     $oclDll = Join-Path "$env:SystemRoot\System32" 'OpenCL.dll'
     if (-not (Test-Path -LiteralPath $oclDll -PathType Leaf)) {
-        return [ordered]@{ Available = $false; PlatformCount = 0; ErrorCode = -999; Reason = 'OpenCL.dll missing' }
+        return [ordered]@{ Available = $false; PlatformCount = 0; GpuDeviceCount = 0; ErrorCode = -999; Reason = 'OpenCL.dll missing' }
     }
     if (-not ('DeckSidecarOpenClProbe' -as [type])) {
         $cs = @'
@@ -148,22 +179,32 @@ using System;
 using System.Runtime.InteropServices;
 public static class DeckSidecarOpenClProbe {
     [DllImport("OpenCL.dll", CallingConvention = CallingConvention.StdCall)]
-    public static extern int clGetPlatformIDs(uint numEntries, IntPtr platforms, out uint numPlatforms);
+    public static extern int clGetPlatformIDs(uint numEntries, [Out] IntPtr[] platforms, out uint numPlatforms);
+    [DllImport("OpenCL.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int clGetDeviceIDs(IntPtr platform, ulong deviceType, uint numEntries, IntPtr devices, out uint numDevices);
 }
 '@
         Add-Type -TypeDefinition $cs -ErrorAction Stop
     }
     try {
         [uint32]$np = 0
-        $rc = [DeckSidecarOpenClProbe]::clGetPlatformIDs(0, [IntPtr]::Zero, [ref]$np)
+        $rc = [DeckSidecarOpenClProbe]::clGetPlatformIDs(0, $null, [ref]$np)
+        if ($rc -ne 0 -or $np -eq 0) {
+            return [ordered]@{ Available = $false; PlatformCount = 0; GpuDeviceCount = 0; ErrorCode = [int]$rc; Reason = "clGetPlatformIDs returned $rc" }
+        }
+        $plats = New-Object IntPtr[] $np
+        $null = [DeckSidecarOpenClProbe]::clGetPlatformIDs($np, $plats, [ref]$np)
+        [uint32]$gpuCount = 0
+        $drc = [DeckSidecarOpenClProbe]::clGetDeviceIDs($plats[0], [uint64]4, 0, [IntPtr]::Zero, [ref]$gpuCount)
         return [ordered]@{
-            Available = ($rc -eq 0 -and $np -gt 0)
+            Available = ($drc -eq 0 -and $gpuCount -gt 0)
             PlatformCount = [int]$np
-            ErrorCode = [int]$rc
-            Reason = if ($rc -eq 0 -and $np -gt 0) { 'OK' } else { "clGetPlatformIDs returned $rc" }
+            GpuDeviceCount = [int]$gpuCount
+            ErrorCode = [int]$drc
+            Reason = if ($drc -eq 0 -and $gpuCount -gt 0) { 'OK' } else { "clGetDeviceIDs(GPU) returned $drc" }
         }
     } catch {
-        return [ordered]@{ Available = $false; PlatformCount = 0; ErrorCode = -998; Reason = $_.Exception.Message }
+        return [ordered]@{ Available = $false; PlatformCount = 0; GpuDeviceCount = 0; ErrorCode = -998; Reason = $_.Exception.Message }
     }
 }
 
@@ -175,8 +216,11 @@ $receipt = [ordered]@{
     Sidecars = @()
     OpenClBefore = $null
     OpenClAfter = $null
+    HipDllMatchBefore = $null
+    HipDllMatchAfter = $null
     RegAmdComp = $null
     OpenClRegistryFix = $null
+    HipDllSync = $null
     Error = $null
     CompletedAt = $null
 }
@@ -198,6 +242,14 @@ try {
 
     $targets = Find-TargetSidecarInfs -SearchPackageRoot $PackageRoot
     $receipt.OpenClBefore = Test-OpenClPlatformCount
+    $amdoclInitTarget = @($targets | Where-Object { $_.Name -eq 'amdocl' } | Select-Object -First 1)
+    if ($amdoclInitTarget.Count -eq 1 -and $amdoclInitTarget[0].TargetInfPath) {
+        $initSrcHip = Join-Path (Split-Path -Parent $amdoclInitTarget[0].TargetInfPath) 'amdhip64_6.dll'
+        $initDstHip = Join-Path "$env:SystemRoot\System32" 'amdhip64_6.dll'
+        if ((Test-Path -LiteralPath $initSrcHip -PathType Leaf) -and (Test-Path -LiteralPath $initDstHip -PathType Leaf)) {
+            $receipt.HipDllMatchBefore = ((Get-FileSha256 $initSrcHip) -eq (Get-FileSha256 $initDstHip))
+        }
+    }
 
     if (-not $DryRun -and -not ('DeckSidecarBinder' -as [type])) {
         $bindCs = @'
@@ -221,7 +273,7 @@ public static class DeckSidecarBinder {
             } else {
                 $curVer = $null
                 try { $curVer = [Version]$before.DriverVersion } catch {}
-                if ($null -eq $curVer -or $curVer -lt $t.TargetVersionObj) {
+                if ((Compare-DriverVersionAndDate -CurVer $curVer -CurDate $before.DriverDateObj -TargetVer $t.TargetVersionObj -TargetDate $t.TargetDateObj) -lt 0) {
                     $needsBind = $true
                 }
             }
@@ -251,7 +303,18 @@ public static class DeckSidecarBinder {
                 } else {
                     $midVer = $null
                     try { $midVer = [Version]$mid.DriverVersion } catch {}
-                    if ($null -eq $midVer -or $midVer -lt $t.TargetVersionObj) { $stillNeeds = $true }
+                    if ((Compare-DriverVersionAndDate -CurVer $midVer -CurDate $mid.DriverDateObj -TargetVer $t.TargetVersionObj -TargetDate $t.TargetDateObj) -lt 0) { $stillNeeds = $true }
+                }
+                # For amdocl: also force SetupAPI (NT AUTHORITY\SYSTEM) re-bind when System32\amdhip64_6.dll
+                # still points to an older unpatched hardlink so SetupAPI atomically replaces it.
+                if (-not $stillNeeds -and $t.Name -eq 'amdocl') {
+                    $tHip = Join-Path (Split-Path -Parent $t.TargetInfPath) 'amdhip64_6.dll'
+                    $sHip = Join-Path "$env:SystemRoot\System32" 'amdhip64_6.dll'
+                    if ((Test-Path -LiteralPath $tHip -PathType Leaf) -and (Test-Path -LiteralPath $sHip -PathType Leaf)) {
+                        if ((Get-FileSha256 $tHip) -ne (Get-FileSha256 $sHip)) {
+                            $stillNeeds = $true
+                        }
+                    }
                 }
             }
             if ($stillNeeds -and $null -ne $mid -and -not [string]::IsNullOrWhiteSpace($mid.HardwareId)) {
@@ -325,6 +388,28 @@ public static class DeckSidecarBinder {
                 }
                 $receipt.OpenClRegistryFix = $applied
             }
+
+            # Verify System32\amdhip64_6.dll matches the bound amdocl DriverStore hardlink (read-only;
+            # System32\amdhip64_6.dll is TrustedInstaller/SYSTEM-owned and updated atomically by SetupAPI above).
+            $srcHip = Join-Path $amdoclDir 'amdhip64_6.dll'
+            $dstHip = Join-Path "$env:SystemRoot\System32" 'amdhip64_6.dll'
+            if (Test-Path -LiteralPath $srcHip -PathType Leaf) {
+                $srcHipSha = Get-FileSha256 $srcHip
+                $dstHipSha = if (Test-Path -LiteralPath $dstHip -PathType Leaf) { Get-FileSha256 $dstHip } else { $null }
+                $matches = ($dstHipSha -eq $srcHipSha)
+                $receipt.HipDllMatchAfter = $matches
+                $receipt.HipDllSync = [ordered]@{
+                    MatchesDriverStore = $matches
+                    DriverStorePath    = $srcHip
+                    System32Path       = $dstHip
+                    DriverStoreSha256  = $srcHipSha
+                    System32Sha256     = $dstHipSha
+                    Note               = if ($matches) { 'OK (System32 hardlink matches bound amdocl DriverStore)' } else { 'Mismatch: ensure amdocl.inf was built with COPYFLG_NO_OVERWRITE cleared (0x00004000) and re-run bind-sidecars -PackageRoot <signed\Display>' }
+                }
+                if (-not $matches) {
+                    Write-Warning $receipt.HipDllSync.Note
+                }
+            }
         }
     }
 
@@ -334,7 +419,7 @@ public static class DeckSidecarBinder {
     Write-Host ''
     Write-Host "=== WHQL Sidecar Binding $(if ($DryRun) { '(DRY RUN)' } else { 'Complete' }) ===" -ForegroundColor Cyan
     $rows | Format-Table -AutoSize
-    Write-Host ("  OpenCL Platforms: before=$($receipt.OpenClBefore.PlatformCount) ($($receipt.OpenClBefore.Reason)) -> after=$($receipt.OpenClAfter.PlatformCount) ($($receipt.OpenClAfter.Reason))") -ForegroundColor $(if ($receipt.OpenClAfter.Available) { 'Green' } else { 'Yellow' })
+    Write-Host ("  OpenCL GPU: before=$($receipt.OpenClBefore.PlatformCount) plat / $($receipt.OpenClBefore.GpuDeviceCount) GPU ($($receipt.OpenClBefore.Reason)) -> after=$($receipt.OpenClAfter.PlatformCount) plat / $($receipt.OpenClAfter.GpuDeviceCount) GPU ($($receipt.OpenClAfter.Reason))") -ForegroundColor $(if ($receipt.OpenClAfter.Available) { 'Green' } else { 'Yellow' })
     Write-Host "  Receipt: $ReceiptPath" -ForegroundColor Gray
 }
 catch {

@@ -7,22 +7,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [1.1.0] - 2026-12-20
 
 ### Added ("Max Unlocks" — Steam Deck OLED & LCD)
-- **Patch #14 — AMD Video Super Resolution (`VideoUpscale` / VSR) Unlock (`src/Patch-VanGoghKmd.ps1`, `recipes/26.12.1.json`):**
-  - Unlocks consumer AMD Video Super Resolution (`0x140199F40` / file offset `0x00199A7E` in `26.12.1`, 6-byte `ja` NOP) on Steam Deck OLED (`DEV_1435`) and LCD (`DEV_163F`), enabled by default with optional `-DisableVsrUnlock` opt-out.
+- **World-First OpenCL 2.1 + AMD HIP 6 (`gfx1033`) GPU Compute Unlock (`src/Patch-VanGoghCompute.ps1`, `recipes/26.12.1.json`):**
+  - Pure PS5.1 + inline C# ROCclr table patcher (Recipe + portable Auto/Pattern mode) patching 3 identical sites in `amdocl64.dll`, `amdocl32.dll`, and `amdhip64_6.dll` (`PalAsicMap[0]` -> `gfx1033`/`Pal::AsicRevision::VanGogh #41` with ASLR-safe `.reloc`, `Isa[gfx1033].runtimePalSupported = 1`, and `pal::Settings::create` switch slot `41` -> `case 5`), cleanly stripping stale certs, recomputing PE checksums, bumping `amdocl.inf` `DriverVer` date, and signing `amdocl.cat` via `Invoke-SignAmdoclSidecar` (enabled by default; optional `-DisableComputeUnlock`).
+  - Verified live on Steam Deck OLED (`DEV_1435`, `gfx1033`): **OpenCL 2.1** compiles via `amd_comgr_2.dll` v2.9 (`amdgcn-amd-amdhsa--gfx1033`) and executes GPU kernels bit-exact (`4` WGP / `8` CUs @ `1600 MHz`); **AMD HIP 6 (`amdhip64_6.dll`)** enumerates `gfx1033` and executes `hipMalloc` / `hipMemset` / `hipMemcpy` bit-exact!
 - **Steam Deck LCD (`DEV_163F`) Support (`-Sku Auto|Oled|Lcd`):**
-  - Added 3-patch LCD mode (AMDGCF bypass + VCE SWIP-12 skip + Patch #14 VSR, preserving all 11 native `0x163F` sites untouched) alongside full 14-patch OLED (`DEV_1435`) mode across `Patch-VanGoghKmd.ps1`, `New-DeckOledInf.ps1`, `Build-Package.ps1`, `Build-ReleaseBundle.ps1`, and `Verify-PostBoot.ps1`.
-- **Vari-Bright Auto-Off at Driver/INF Level (`src/New-DeckOledInf.ps1`):**
-  - Sets `PP_VariBrightFeatureEnable=0` and `DALRULE_DISABLEVARIBRIGHTBYDEFAULT=1` (and removes both from `DelReg`) so OLED gamma/contrast stays accurate out of the box—even for driver-only installs.
-- **WHQL Sidecar Binder (`src/Sync-Sidecars.ps1` / `Invoke-DeckAmd.ps1 bind-sidecars`):**
-  - Fixes unbound `SWC\AMDOCL*` (previously stuck on stock Valve `32.0.11002.3007`) and `SWC\AMDFDANS*` (previously inbox `c_swcomponent.inf`) by binding the staged `26.12.1` Microsoft WHQL sidecars (`amdocl.inf`, `amdfdans.inf`, `amdwin.inf`, `amdfendr.inf`, `amdxe.inf`) and registering OpenCL via `regamdcomp.exe`—unlocking live **OpenCL**, **HIP 6 (`amdhip64_6.dll`)**, **HIP-RT**, and **AMD Dynamic Audio Noise Suppression**.
+  - Added 2-patch LCD mode (AMDGCF bypass + VCE SWIP-12 skip, preserving all 18 native `0x163F` sites untouched) alongside full 13-patch OLED (`DEV_1435`) mode across `Patch-VanGoghKmd.ps1`, `New-DeckOledInf.ps1`, `Build-Package.ps1`, `Build-ReleaseBundle.ps1`, and `Verify-PostBoot.ps1`.
+- **Native OLED Brightness3 (`DalBr3SdrSupport = 2`) & DMUB ABM v2.4 / `DeckLux` Fix (`src/New-DeckOledInf.ps1`, `src/Verify-PostBoot.ps1`):**
+  - Adds **`HKR,,DalBr3SdrSupport,%REG_DWORD%,2`** to `[ati2mtag_VanGogh_SoftwareDeviceSettings]` (stripped from `DelReg`), restoring Valve `11002`'s exact default (`DalBrightnessDDI = 3` + `DalNitsBasedBrightness = 1` + `{db524086-ba90-4e1e-be42-894e94ecf289}\brightness`) that AMD `21045` defaulted to `0` and omitted from the Per-ASIC table on Van Gogh — fixing physical OLED eDP AUX nits (`6–496 nits`) backlight control & **`DeckLux`** adaptive brightness with zero KMD bytes!
+  - Explicitly keeps `PP_VariBrightFeatureEnable` and `DALRULE_DISABLEVARIBRIGHTBYDEFAULT` in `DelReg` (never setting `PP_VariBrightFeatureEnable=0`, which disables DMUB ABM v2.4 hardware backlight control on `VLV3003` / `ANX7530 U`), and adds live `DalBr3SdrSupport == 2`, `{db524086...}\brightness`, `WmiMonitorBrightness`, and `PP_VariBrightFeatureEnable != 0` checks in `Verify-PostBoot.ps1`.
+- **Opt-In Experimental KMD VSR Patch (`-EnableExperimentalVsrKmd`, `0x00199A7E`) & `ADL2_MMD_Features_Caps` Probe:**
+  - Kept Patch #14 (`vsr_vangogh_unlock` at `0x00199A7E`) available as opt-in `-EnableExperimentalVsrKmd` (default `$false` because live `ADL2_MMD_Features_Caps` attestation confirmed `amdxx64.dll` UMD still independently masks `VideoUpScale` bit 0 off on Van Gogh).
+- **Sidecar Binder (`src/Sync-Sidecars.ps1` / `Invoke-DeckAmd.ps1 bind-sidecars`):**
+  - Binds our patched `amdocl.inf` (OpenCL 2.1 + HIP 6 `gfx1033`, syncing `amdhip64_6.dll` to `System32`) and `26.12.1` Microsoft WHQL sidecars (`amdfdans.inf`, `amdwin.inf`, `amdfendr.inf`, `amdxe.inf`), registering OpenCL via `regamdcomp.exe` — unlocking live **OpenCL 2.1**, **HIP 6**, **HIP-RT**, and **AMD Dynamic Audio Noise Suppression**.
 - **Reversible Windows Update GPU Driver Blocker (`src/Set-WuDriverLock.ps1` / `wu-lock` & `wu-unlock`):**
-  - Granular `DenyDeviceIDs` policy targeting only Steam Deck GPU PCI IDs (works on both Windows 11 Home & Pro while preserving unrelated user rules); automatically paused and re-armed during `install`, `Install-Prepatched.ps1`, and `rollback`.
+  - Granular `DenyDeviceIDs` policy targeting only Steam Deck GPU PCI IDs (works on both Windows 11 Home & Pro while preserving unrelated user rules); `install` / `Install-Prepatched.ps1` disarms the lock across the pending cold boot so Windows PnP cleanly activates the new driver, and users re-arm `wu-lock` after boot.
 - **1-Click Companion Adrenalin UI Bundle & `-FetchUi` (`Build-ReleaseBundle.ps1 -BuildUiBundle`, `Install-AdrenalinUI.ps1 -FetchUi`):**
-  - Builds `deck-amd-adrenalin-<ver>-ui.zip` (`ccc2_install.exe` + `AMDSoftwareCompatibilityTool.exe` + `ADDL_Common.dll` + `Install-UiBundle.ps1`) to upgrade Adrenalin UI, clear the 60 FPS Power Saver cap, and bind WHQL sidecars in one command.
+  - Builds `deck-amd-adrenalin-<ver>-ui.zip` (`ccc2_install.exe` + `AMDSoftwareCompatibilityTool.exe` + `ADDL_Common.dll` + `Install-UiBundle.ps1`) to upgrade Adrenalin UI, clear the 60 FPS Power Saver cap, and bind sidecars in one command.
 - **Enhanced Diagnostics & Automated 3-Bundle GitHub Releases:**
-  - `Probe-Adl2.ps1` & `Verify-PostBoot.ps1` now verify live OpenCL platform/CUs, `AMDOCL`/`AMDFDANS` sidecar binding, VSR registry state, and Vari-Bright auto-off.
-  - `doctor` auto-detects SKU (`OLED DEV_1435` vs `LCD DEV_163F`), WU lock state, sidecar binding, and checks for unpatched OLED Bluetooth `qcbtuart.sys` (`1.0.0.14`) sleep BSOD risk.
-  - `.github/workflows/release-driver.yml` now builds, smoke-tests (`-DryRun`), and attaches all 3 verified bundles (`oled-prepatched.zip`, `lcd-prepatched.zip`, `ui.zip`) with combined `SHA256SUMS.txt` and unified `release-notes.md`.
+  - `Probe-Adl2.ps1` & `Verify-PostBoot.ps1` now verify `ADL2_MMD_Features_Caps`, live **OpenCL 2.1 (`gfx1033`)**, live **HIP 6 (`amdhip64_6.dll`, `gfx1033`)**, `AMDOCL`/`AMDFDANS` sidecar binding, and ABM v2.4 backlight safety (`PP_VariBrightFeatureEnable != 0` + `WmiMonitorBrightness`).
+  - `doctor` auto-detects SKU (`OLED DEV_1435` vs `LCD DEV_163F`), WU lock state, OpenCL / HIP 6 / sidecar binding, and checks for unpatched OLED Bluetooth `qcbtuart.sys` (`1.0.0.14`) sleep BSOD risk.
+  - `.github/workflows/release-driver.yml` now validates both KMD (OLED + LCD) and Compute (`Patch-VanGoghCompute.ps1`) gates, builds/smoke-tests (`-DryRun`) all 3 verified bundles (`oled-prepatched.zip`, `lcd-prepatched.zip`, `ui.zip`), and attaches combined `SHA256SUMS.txt` + unified `release-notes.md`.
 
 ## [1.0.0] - 2026-12-20
 

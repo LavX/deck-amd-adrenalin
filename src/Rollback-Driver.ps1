@@ -32,6 +32,7 @@ $receipt = [ordered]@{
     StartedAt = (Get-Date).ToUniversalTime().ToString('o')
     DryRun = [bool]$DryRun
     SafeMode = $false
+    WuLockDisarmedForBoot = $false
     TargetInfPath = $null
     RemovedPatchedOems = @()
     BindResult = $null
@@ -130,6 +131,8 @@ try {
     }
 
     $wuToken = Suspend-WuDriverLock
+    $receipt.WuLockDisarmedForBoot = [bool]$wuToken.WasLocked
+    $rollbackOk = $false
     try {
         if (-not $KeepPatchedStaged) {
             foreach ($drv in $stagedPatched) {
@@ -174,8 +177,11 @@ public static class DeckRollbackBinder {
                 throw "Both forced binding (Win32 $err) and pnputil fallback (exit $LASTEXITCODE) failed."
             }
         }
+        $rollbackOk = $true
     } finally {
-        Resume-WuDriverLock -Token $wuToken
+        if (-not $rollbackOk) {
+            Resume-WuDriverLock -Token $wuToken
+        }
     }
 
     $receipt.ConfiguredAfter = Get-DeckGpuSnapshot
@@ -183,6 +189,9 @@ public static class DeckRollbackBinder {
     Write-Host ''
     Write-Host "SUCCESS: Rollback to $resolvedInf configured." -ForegroundColor Green
     Write-Host "Receipt: $ReceiptPath" -ForegroundColor Cyan
+    if ($receipt.WuLockDisarmedForBoot) {
+        Write-Host 'NOTE: Windows Update GPU lock (DenyDeviceIDs) was disarmed so rollback completes cleanly on cold boot.' -ForegroundColor Yellow
+    }
     Write-Host 'Please perform a full shutdown and power on manually to complete rollback.' -ForegroundColor Yellow
 }
 catch {

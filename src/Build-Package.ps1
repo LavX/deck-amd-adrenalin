@@ -27,7 +27,9 @@ param(
     [Alias('Mode')]
     [ValidateSet('Auto', 'Recipe', 'Pattern')]
     [string]$PatchMode = 'Auto',
-    [switch]$DisableVsrUnlock,
+    [int]$DriverDateOffsetDays = 1,
+    [switch]$EnableExperimentalVsrKmd,
+    [switch]$DisableComputeUnlock,
     [switch]$Display2Only,
     [switch]$SkipSigning,
     [switch]$AutoBootstrap,
@@ -152,18 +154,18 @@ $patchedKmdPath = Join-Path $patchedDir 'amdkmdag.sys'
 $patchReceiptPath = Join-Path $patchedDir 'patch-receipt.json'
 
 $patchArgs = @{
-    SourcePath       = $src.KmdPath
-    OutputPath       = $patchedKmdPath
-    ReceiptPath      = $patchReceiptPath
-    Mode             = $PatchMode
-    Sku              = $resolvedSku
-    DisableVsrUnlock = [bool]$DisableVsrUnlock
+    SourcePath               = $src.KmdPath
+    OutputPath               = $patchedKmdPath
+    ReceiptPath              = $patchReceiptPath
+    Mode                     = $PatchMode
+    Sku                      = $resolvedSku
+    EnableExperimentalVsrKmd = [bool]$EnableExperimentalVsrKmd
 }
 if (-not [string]::IsNullOrWhiteSpace($RecipePath) -and (Test-Path -LiteralPath $RecipePath -PathType Leaf)) {
     $patchArgs['RecipePath'] = $RecipePath
 }
 
-Write-Host "Patching amdkmdag.sys for Steam Deck $resolvedSku (VSR Unlock=$(-not [bool]$DisableVsrUnlock))..." -ForegroundColor Cyan
+Write-Host "Patching amdkmdag.sys for Steam Deck $resolvedSku (ExperimentalVsrKmd=$([bool]$EnableExperimentalVsrKmd))..." -ForegroundColor Cyan
 & $patcherScript @patchArgs
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $patchedKmdPath -PathType Leaf)) {
     throw "Patch-VanGoghKmd.ps1 failed (exit $LASTEXITCODE)."
@@ -182,9 +184,9 @@ $null = New-Item -ItemType Directory -Path $destPayloadDir -Force
 $infName = if ($resolvedSku -eq 'Lcd') { 'amddecklcd.inf' } else { 'amddeckoled.inf' }
 $catName = if ($resolvedSku -eq 'Lcd') { 'amddecklcd.cat' } else { 'amddeckoled.cat' }
 $destInfPath = Join-Path $displayRoot $infName
-$infJson = (& $infGenerator -ExtractedRoot $extractedRoot -OutputPath $destInfPath -Sku $resolvedSku -CatalogFileName $catName) -join "`n"
+$infJson = (& $infGenerator -ExtractedRoot $extractedRoot -OutputPath $destInfPath -Sku $resolvedSku -DriverDateOffsetDays $DriverDateOffsetDays -CatalogFileName $catName) -join "`n"
 $infInfo = $infJson | ConvertFrom-Json
-Write-Host "Generated $infName ($($infInfo.Bytes) B, Sku=$resolvedSku, SHA256 $($infInfo.Sha256))" -ForegroundColor Green
+Write-Host "Generated $infName ($($infInfo.Bytes) B, Sku=$resolvedSku, DriverVer=$($infInfo.DriverDate), $($infInfo.DriverVersion), SHA256 $($infInfo.Sha256))" -ForegroundColor Green
 
 # Copy patch-receipt.json into Display\ for transparency & downstream verification
 if (Test-Path -LiteralPath $patchReceiptPath -PathType Leaf) {
@@ -204,7 +206,16 @@ foreach ($member in $expectedMembers) {
     }
 }
 
-# Copy the 5 reachable Microsoft-signed sidecars with exact INF/CAT closure
+# Copy the 5 reachable sidecars (4 untouched Microsoft-signed + amdocl with optional OpenCL 2.1 / HIP 6 unlock)
+$computePatcher = Join-Path $PSScriptRoot 'Patch-VanGoghCompute.ps1'
+$doComputeUnlock = (-not [bool]$DisableComputeUnlock)
+if ($doComputeUnlock) {
+    Assert-FileLeaf $computePatcher 'Compute patcher script (Patch-VanGoghCompute.ps1)'
+}
+$amdoclPatchedDllNames = @('amdocl64.dll', 'amdocl32.dll', 'amdhip64_6.dll')
+$amdoclUnsignedHashes = [ordered]@{}
+$computeReceiptPath = Join-Path $WorkDir 'patched-compute\compute-patch-receipt.json'
+
 $sidecars = @('amdfdans', 'amdfendr', 'amdocl', 'amdwin', 'amdxe')
 $sidecarSummary = [ordered]@{}
 foreach ($sc in $sidecars) {
@@ -216,27 +227,95 @@ foreach ($sc in $sidecars) {
     if ($scInf.Count -ne 1 -or $scCat.Count -ne 1) {
         throw "Sidecar $sc must contain exactly 1 INF and 1 CAT."
     }
-    $scExpected = @(Get-InfSourceDisksFiles -InfPath $scInf[0].FullName) + @($scInf[0].Name, $scCat[0].Name)
-    foreach ($fn in $scExpected) {
-        $sf = Join-Path $scSrcDir $fn
-        Assert-FileLeaf $sf "Sidecar $sc member $fn"
-        Copy-OrHardLink -Src $sf -Dst (Join-Path $scDstDir $fn)
-    }
-    $catFile = Join-Path $scDstDir $scCat[0].Name
-    $catSig = Get-AuthenticodeSignature -FilePath $catFile
-    if ([string]$catSig.Status -ne 'Valid') {
-        throw "Sidecar $sc catalog failed Authenticode check: $($catSig.Status)"
-    }
-    $sidecarSummary[$sc] = [ordered]@{
-        Inf = $scInf[0].Name
-        Catalog = $scCat[0].Name
-        FileCount = $scExpected.Count
-        CatalogSha256 = Get-FileSha256 $catFile
+    $scDiskFiles = @(Get-InfSourceDisksFiles -InfPath $scInf[0].FullName)
+
+    if ($sc -eq 'amdocl' -and $doComputeUnlock) {
+        # Copy untouched amdocl members (excluding stale Microsoft .cat and the 3 DLLs to be patched)
+        foreach ($fn in $scDiskFiles) {
+            if ($amdoclPatchedDllNames -contains $fn.ToLowerInvariant()) { continue }
+            $sf = Join-Path $scSrcDir $fn
+            Assert-FileLeaf $sf "Sidecar amdocl member $fn"
+            Copy-OrHardLink -Src $sf -Dst (Join-Path $scDstDir $fn)
+        }
+
+        # Copy & date-bump amdocl.inf (+DriverDateOffsetDays) as a fresh file so extracted source stays pristine.
+        # Also clear COPYFLG_NO_OVERWRITE (0x40) on amdhip64_6.dll (0x00004040 -> 0x00004000) so SetupAPI replaces
+        # any pre-existing stock unpatched System32\amdhip64_6.dll on upgrade.
+        $oclInfText = [IO.File]::ReadAllText($scInf[0].FullName, [Text.Encoding]::ASCII)
+        $oclVerMatch = [regex]::Match($oclInfText, '(?im)^DriverVer\s*=\s*(?<date>[^,\r\n]+)\s*,\s*(?<ver>[^\r\n;\s]+)')
+        $oclEffectiveDate = if ($oclVerMatch.Success) { $oclVerMatch.Groups['date'].Value.Trim() } else { '' }
+        if ($oclVerMatch.Success -and $DriverDateOffsetDays -ne 0) {
+            $oclDateObj = [DateTime]::ParseExact($oclEffectiveDate, 'MM/dd/yyyy', [Globalization.CultureInfo]::InvariantCulture)
+            $oclEffectiveDate = $oclDateObj.AddDays($DriverDateOffsetDays).ToString('MM/dd/yyyy', [Globalization.CultureInfo]::InvariantCulture)
+            $oclVerStr = $oclVerMatch.Groups['ver'].Value.Trim()
+            $oclRx = '(?im)^DriverVer\s*=\s*' + [regex]::Escape($oclVerMatch.Groups['date'].Value.Trim()) + '\s*,\s*' + [regex]::Escape($oclVerStr) + '\b'
+            $oclInfText = [regex]::Replace($oclInfText, $oclRx, ("DriverVer={0}, {1}" -f $oclEffectiveDate, $oclVerStr), 1)
+        }
+        $oclInfText = [regex]::Replace($oclInfText, '(?im)^(amdhip64_6\.dll,,,)0x00004040\b', '${1}0x00004000')
+        [IO.File]::WriteAllText((Join-Path $scDstDir $scInf[0].Name), $oclInfText, [Text.Encoding]::ASCII)
+
+        # Patch amdocl64.dll, amdocl32.dll, and amdhip64_6.dll for Van Gogh (gfx1033) OpenCL 2.1 + HIP 6
+        $computeArgs = @{
+            SourceDir   = $scSrcDir
+            OutputDir   = $scDstDir
+            Mode        = $PatchMode
+            ReceiptPath = $computeReceiptPath
+        }
+        if (-not [string]::IsNullOrWhiteSpace($RecipePath) -and (Test-Path -LiteralPath $RecipePath -PathType Leaf)) {
+            $computeArgs['RecipePath'] = $RecipePath
+        }
+        Write-Host 'Patching amdocl compute DLLs (amdocl64.dll, amdocl32.dll, amdhip64_6.dll) for Van Gogh (gfx1033) OpenCL 2.1 + HIP 6...' -ForegroundColor Cyan
+        & $computePatcher @computeArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "Patch-VanGoghCompute.ps1 failed (exit $LASTEXITCODE)."
+        }
+        if (Test-Path -LiteralPath $computeReceiptPath -PathType Leaf) {
+            Copy-Item -LiteralPath $computeReceiptPath -Destination (Join-Path $displayRoot 'compute-patch-receipt.json') -Force
+        }
+        foreach ($dllName in $amdoclPatchedDllNames) {
+            $dp = Join-Path $scDstDir $dllName
+            Assert-FileLeaf $dp "Patched compute DLL $dllName"
+            $amdoclUnsignedHashes[$dllName] = [ordered]@{
+                Bytes  = (Get-Item -LiteralPath $dp).Length
+                Sha256 = Get-FileSha256 $dp
+            }
+        }
+        $sidecarSummary[$sc] = [ordered]@{
+            Inf = $scInf[0].Name
+            Catalog = $scCat[0].Name
+            Patched = $true
+            DriverDate = $oclEffectiveDate
+            FileCount = $scDiskFiles.Count + 1
+            CatalogSha256 = $null
+            UnsignedDllHashes = $amdoclUnsignedHashes
+            SignedDllHashes = $null
+            CatalogVerification = $null
+        }
+    } else {
+        $scExpected = $scDiskFiles + @($scInf[0].Name, $scCat[0].Name)
+        foreach ($fn in $scExpected) {
+            $sf = Join-Path $scSrcDir $fn
+            Assert-FileLeaf $sf "Sidecar $sc member $fn"
+            Copy-OrHardLink -Src $sf -Dst (Join-Path $scDstDir $fn)
+        }
+        $catFile = Join-Path $scDstDir $scCat[0].Name
+        $catSig = Get-AuthenticodeSignature -FilePath $catFile
+        if ([string]$catSig.Status -ne 'Valid') {
+            throw "Sidecar $sc catalog failed Authenticode check: $($catSig.Status)"
+        }
+        $sidecarSummary[$sc] = [ordered]@{
+            Inf = $scInf[0].Name
+            Catalog = $scCat[0].Name
+            Patched = $false
+            FileCount = $scExpected.Count
+            CatalogSha256 = Get-FileSha256 $catFile
+        }
     }
 }
 
 # 5. Optional signing (local per-machine cert OR temporary PFX in CI)
 $signInfo = $null
+$amdoclSignInfo = $null
 $tempPfxThumbprint = $null
 if (-not $SkipSigning) {
     try {
@@ -249,7 +328,7 @@ if (-not $SkipSigning) {
         } else {
             $cert = Get-OrCreateLocalSigningCert -Thumbprint $CertificateThumbprint
         }
-        Write-Host "Building catalog and signing with cert $($cert.Thumbprint)..." -ForegroundColor Cyan
+        Write-Host "Building catalog and signing Display package with cert $($cert.Thumbprint)..." -ForegroundColor Cyan
         $signInfo = Invoke-SignDisplayPackage `
             -DisplayRoot $displayRoot `
             -InfName $infName `
@@ -258,6 +337,19 @@ if (-not $SkipSigning) {
             -Certificate $cert `
             -Inf2CatPath $inf2CatPath `
             -SignToolPath $signToolPath
+
+        if ($doComputeUnlock) {
+            Write-Host "Building catalog and signing patched amdocl compute sidecar with cert $($cert.Thumbprint)..." -ForegroundColor Cyan
+            $amdoclSignInfo = Invoke-SignAmdoclSidecar `
+                -AmdoclDir (Join-Path $displayRoot 'amdocl') `
+                -Certificate $cert `
+                -Inf2CatPath $inf2CatPath `
+                -SignToolPath $signToolPath
+            $sidecarSummary['amdocl'].CatalogSha256 = $amdoclSignInfo.CatalogSha256
+            $sidecarSummary['amdocl'].SignedDllHashes = $amdoclSignInfo.SignedDlls
+            $sidecarSummary['amdocl'].CatalogVerification = $amdoclSignInfo.CatalogVerification
+            $sidecarSummary['amdocl'].FileCount = $amdoclSignInfo.MemberCount + 1
+        }
     } finally {
         if ($tempPfxThumbprint) {
             Remove-TemporaryPfxCert -Thumbprint $tempPfxThumbprint
@@ -278,12 +370,16 @@ $manifest = [ordered]@{
     Schema = 'deck-amd-adrenalin-manifest/v1'
     BuiltAt = (Get-Date).ToUniversalTime().ToString('o')
     Sku = $resolvedSku
-    VsrUnlockEnabled = (-not [bool]$DisableVsrUnlock)
+    ExperimentalVsrKmdEnabled = [bool]$EnableExperimentalVsrKmd
+    VsrUnlockEnabled = [bool]$EnableExperimentalVsrKmd
+    ComputeUnlockEnabled = $doComputeUnlock
+    AmdoclPatched = $doComputeUnlock
     Signed = (-not [bool]$SkipSigning)
     SignedDisplayRoot = $displayRoot
     ExtractedRoot = $extractedRoot
     DriverVersion = $src.DriverVersion
-    DriverDate = $src.DriverDate
+    DriverDate = [string]$infInfo.DriverDate
+    DriverDateOffsetDays = $DriverDateOffsetDays
     RadeonSoftwareVersion = $src.RadeonSoftwareVersion
     ReleaseVersion = $src.ReleaseVersion
     ServiceName = $src.ServiceName

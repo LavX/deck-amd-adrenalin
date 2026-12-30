@@ -22,10 +22,10 @@
 | **Vulkan / OpenGL** | Older 2024 runtimes | **Vulkan `1.4.315`** (`198` exts, **`VK_KHR_cooperative_matrix`**) / **OpenGL `4.6`** |
 | **AMD FSR 4.1 (INT8 MLSR)** | Unsupported | **Unlocked natively (`FSR4Lite_Int8`, `MLSR_FSR4 = 1`)** |
 | **AFMF 2.1 (Frame Gen)** | Unsupported | **Unlocked (`AFMF = 1`, incl. DWM/borderless mode)** |
-| **AMD Video Super Resolution (VSR)** | Blocked on Van Gogh | **Unlocked (Patch #14 — consumer `VideoUpscale`)** |
 | **Enhanced Sync (TurboSync)** | Unsupported / Gated | **Unlocked (`TurboSync = 1`, `KMD_TurboSyncControl=2`)** |
-| **OpenCL + HIP 6 + AI Noise Suppression** | Unbound / outdated Valve sidecar | **WHQL Sidecar Binder (`bind-sidecars`):** live **OpenCL**, **HIP 6**, **HIP-RT**, & **AMD AI Audio Noise Suppression** |
-| **OLED Color & Tuning** | Vari-Bright shifts / EPROCESS leak | **Vari-Bright Auto-Off**, `EnableUlps=0`, `ShaderCache=Always On`, **90 Hz uncapped** |
+| **OpenCL 2.1 + AMD HIP 6 (`gfx1033`)** | Broken (`CL_PLATFORM_NOT_FOUND` / ROCclr omits `#41`) | **WORLD-FIRST UNLOCK (`Patch-VanGoghCompute.ps1`):** live **OpenCL 2.1** (bit-exact GPU kernels) & **AMD HIP 6** (`hipMalloc`/`hipMemcpy`) on OLED & LCD! |
+| **AMD AI Audio Noise Suppression** | Unbound (`c_swcomponent.inf`) | **WHQL Sidecar Binder (`bind-sidecars`):** live **AMD Dynamic Audio Noise Suppression** (`amdfdans.inf`) |
+| **OLED Backlight & `DeckLux`** | Stock Brightness3 / EPROCESS leak | **`DalBr3SdrSupport = 2`** (restores native **Brightness3 / eDP AUX nits** + **`DeckLux`**) + DMUB ABM v2.4 preserved, `EnableUlps=0`, `ShaderCache=Always On`, **90 Hz uncapped** |
 | **Windows Update Protection** | WU silently downgrades driver | **Reversible `wu-lock` / `wu-unlock`** (granular `DenyDeviceIDs` on Win11 Home & Pro) |
 | **VCN3 Hardware Video** | Limited / missing encode paths | **24 DXVA profiles (incl. AV1 10-bit decode) + AMF H.264/HEVC encode** |
 
@@ -49,19 +49,19 @@ Read carefully before installing:
 ### Option A: Quick Install from Prepatched GitHub Releases (Fastest)
 
 Each [GitHub Release](https://github.com/LavX/deck-amd-adrenalin/releases) publishes **3 verified bundles** alongside `SHA256SUMS.txt`:
-- `deck-amd-adrenalin-<ver>-oled-prepatched.zip` — **Steam Deck OLED (`DEV_1435`)** driver bundle (14 KMD patches incl. VSR + Vari-Bright auto-off)
-- `deck-amd-adrenalin-<ver>-lcd-prepatched.zip` — **Steam Deck LCD (`DEV_163F`)** driver bundle (3 KMD patches incl. VSR + Vari-Bright auto-off)
-- `deck-amd-adrenalin-<ver>-ui.zip` — **Companion Adrenalin UI + WHQL Sidecar Binder** (official `ccc2_install.exe` + 1-click `Install-UiBundle.ps1`)
+- `deck-amd-adrenalin-<ver>-oled-prepatched.zip` — **Steam Deck OLED (`DEV_1435`)** driver bundle (13 live-verified KMD patches + **OpenCL 2.1 & HIP 6 `gfx1033` compute unlock** + **`DalBr3SdrSupport = 2` OLED Brightness3 & `DeckLux` fix**)
+- `deck-amd-adrenalin-<ver>-lcd-prepatched.zip` — **Steam Deck LCD (`DEV_163F`)** driver bundle (2 live-verified KMD patches + **OpenCL 2.1 & HIP 6 `gfx1033` compute unlock**)
+- `deck-amd-adrenalin-<ver>-ui.zip` — **Companion Adrenalin UI + Sidecar Binder** (official `ccc2_install.exe` + 1-click `Install-UiBundle.ps1`)
 
 1. Download the driver ZIP matching your Deck (`oled` or `lcd`) plus `deck-amd-adrenalin-<ver>-ui.zip` (verify hashes against `SHA256SUMS.txt`).
 2. Extract the driver ZIP to a short path (e.g., `C:\DeckAmd`), open an **Administrator Windows PowerShell 5.1** window inside it, and run:
 
 ```powershell
-# Creates your own per-machine local test-signing cert, builds & signs amddeck*.cat,
-# verifies 133/133 catalog members via WinTrust CryptCAT, trusts your local cert,
+# Creates your own per-machine local test-signing cert, builds & signs amddeck*.cat
+# and patched amdocl.cat (OpenCL 2.1 + HIP 6), verifies catalog integrity via WinTrust
+# CryptCAT, trusts your local cert, disarms any active wu-lock for the pending cold boot,
 # and stages the driver set via DiInstallDriverW(DIIRFLAG_INSTALL_AS_SET).
-# (Add -LockWindowsUpdate to also prevent Windows Update from downgrading your GPU driver.)
-.\Install-Prepatched.ps1 -LockWindowsUpdate
+.\Install-Prepatched.ps1
 ```
 
 3. Perform a **FULL COLD SHUTDOWN** (do **NOT** click Restart):
@@ -72,13 +72,14 @@ shutdown /s /t 0
 
 Wait ~10 seconds after the Deck powers off completely, then press the Power button.
 
-4. After booting back into Windows, extract `deck-amd-adrenalin-<ver>-ui.zip` and run (Admin PowerShell 5.1) to install matching Adrenalin `26.12.1` UI, clear the 60 FPS Power Saver cap, and bind WHQL OpenCL/HIP 6 + AMD AI Noise Suppression sidecars:
+4. After booting back into Windows, extract `deck-amd-adrenalin-<ver>-ui.zip` and run (Admin PowerShell 5.1) to install matching Adrenalin `26.12.1` UI, clear the 60 FPS Power Saver cap, and bind OpenCL 2.1 / HIP 6 + WHQL AMD AI Noise Suppression sidecars (then optionally arm `wu-lock` so Windows Update cannot downgrade your GPU driver):
 
 ```powershell
 .\Install-UiBundle.ps1
+.\tools\Set-WuDriverLock.ps1 -Action Lock
 ```
 
-5. Verify the live driver, all 10 Graphics APIs, ADL2 feature unlocks, OpenCL/sidecars, and VCN3 hardware video:
+5. Verify the live driver, all 10 Graphics APIs, ADL2 feature unlocks (incl. `ADL2_MMD_Features_Caps` VSR), live OpenCL 2.1 & HIP 6 (`gfx1033`), sidecars, and VCN3 hardware video:
 
 ```powershell
 .\tools\Verify-PostBoot.ps1
@@ -91,26 +92,29 @@ Wait ~10 seconds after the Deck powers off completely, then press the Power butt
 Open an **elevated (Administrator) Windows PowerShell 5.1** window in the cloned repository folder:
 
 ```powershell
-# 1. Check prerequisites (detected OLED/LCD SKU, TestSigning, Secure Boot, tools, sidecars, BT advisory)
+# 1. Check prerequisites (detected OLED/LCD SKU, TestSigning, Secure Boot, tools, OpenCL/HIP 6, BT advisory)
 .\Invoke-DeckAmd.ps1 doctor
 
-# 2. Download official Adrenalin 26.12.1 from drivers.amd.com, patch Display2 KMD for your SKU,
-#    generate self-contained INF (with Vari-Bright auto-off), build catalog, and sign locally.
+# 2. Download official Adrenalin 26.12.1 from drivers.amd.com, patch Display2 KMD + ROCclr OpenCL/HIP 6
+#    for your SKU, generate self-contained INF (with DalBr3SdrSupport=2 OLED Brightness3 & DeckLux fix), build catalogs, and sign locally.
 .\Invoke-DeckAmd.ps1 build -AutoBootstrap
 
-# 3. Stage the signed driver set + official Microsoft-signed sidecars (Admin required)
-.\Invoke-DeckAmd.ps1 install -LockWindowsUpdate
+# 3. Stage the signed driver set + patched amdocl + Microsoft-signed sidecars (Admin required).
+#    Automatically disarms wu-lock across the pending cold boot so Windows PnP cleanly activates the driver.
+.\Invoke-DeckAmd.ps1 install
 ```
 
 **4. Perform a FULL COLD SHUTDOWN (`shutdown /s /t 0`, wait ~10s, press Power — do NOT click Restart).**
 
 ```powershell
 # 5. Install matching Adrenalin 26.12.1 UI (pass -FetchUi if you don't have local extracted UI files),
-#    clear any 60 FPS Power Saver / Chill cap, and bind WHQL OpenCL / HIP 6 / Noise Suppression sidecars
+#    clear any 60 FPS Power Saver / Chill cap, bind OpenCL 2.1 / HIP 6 + WHQL Noise Suppression sidecars,
+#    and re-arm Windows Update GPU protection
 .\Invoke-DeckAmd.ps1 ui -DisablePowerSaverCap
 .\Invoke-DeckAmd.ps1 bind-sidecars
+.\Invoke-DeckAmd.ps1 wu-lock
 
-# 6. Run full post-boot verification (10/10 Graphics APIs, ADL2 unlocks, OpenCL/sidecars, VCN3, Event Log)
+# 6. Run full post-boot verification (10/10 Graphics APIs, ADL2/VSR unlocks, live OpenCL 2.1 + HIP 6, VCN3, Event Log)
 .\Invoke-DeckAmd.ps1 verify
 ```
 
@@ -135,13 +139,13 @@ To target a specific DriverStore INF instead of auto-detecting Valve's stock dri
 | Command | Admin? | Purpose |
 |---|---|---|
 | `.\Invoke-DeckAmd.ps1 doctor` | No | Preflight check: detected SKU (`OLED DEV_1435` / `LCD DEV_163F`), OS, Test-Signing, Secure Boot, WU lock state, sidecar binding, `7z.exe`/`Inf2Cat.exe`, OLED `qcbtuart.sys` BT BSOD advisory. |
-| `.\Invoke-DeckAmd.ps1 build` | No | Downloads/extracts official AMD installer (or `-InstallerPath` / `-ExtractedDir`), patches `amdkmdag.sys` (`-Sku Auto\|Oled\|Lcd`, `-PatchMode Auto\|Recipe\|Pattern`, optional `-DisableVsrUnlock`), builds INF with Vari-Bright auto-off, creates & signs `.cat`. |
-| `.\Invoke-DeckAmd.ps1 install` | **Yes** | Auto-pauses WU GPU lock, trusts local `.cer`, stages sidecars, installs signed set via `DiInstallDriverW(DIIRFLAG_INSTALL_AS_SET)`, prompts for full cold shutdown (optional `-LockWindowsUpdate`). |
+| `.\Invoke-DeckAmd.ps1 build` | No | Downloads/extracts official AMD installer (or `-InstallerPath` / `-ExtractedDir`), patches `amdkmdag.sys` (`-Sku Auto\|Oled\|Lcd`, `-PatchMode Auto\|Recipe\|Pattern`, optional `-EnableExperimentalVsrKmd`) and ROCclr `amdocl64`/`amdocl32`/`amdhip64_6` (optional `-DisableComputeUnlock`), builds INF with `DalBr3SdrSupport=2` (OLED Brightness3 & `DeckLux`) + ABM v2.4 safety, creates & signs `.cat` files. |
+| `.\Invoke-DeckAmd.ps1 install` | **Yes** | Disarms `wu-lock` across the pending cold boot so Windows PnP activates cleanly, trusts local `.cer`, stages patched `amdocl` + Microsoft-signed sidecars, installs signed set via `DiInstallDriverW(DIIRFLAG_INSTALL_AS_SET)`, prompts for full cold shutdown (re-arm `wu-lock` after boot). |
 | `.\Invoke-DeckAmd.ps1 ui` | **Yes** | Installs matching official `ccc2_install.exe` via `AMDSoftwareCompatibilityTool.exe`; pass `-DisablePowerSaverCap` to uncap 90 Hz OLED and `-FetchUi` to auto-download/extract only the UI binaries when not extracted locally. |
-| `.\Invoke-DeckAmd.ps1 bind-sidecars` | **Yes** | Binds `26.12.1` Microsoft WHQL sidecars (`amdocl.inf`, `amdfdans.inf`, `amdwin.inf`, `amdfendr.inf`, `amdxe.inf`) and registers OpenCL via `regamdcomp.exe` — unlocks live OpenCL, HIP 6, HIP-RT, and AMD AI Noise Suppression (`-DryRun` supported). |
+| `.\Invoke-DeckAmd.ps1 bind-sidecars` | **Yes** | Binds our patched `amdocl.inf` (OpenCL 2.1 + AMD HIP 6 `gfx1033`) and `26.12.1` Microsoft WHQL sidecars (`amdfdans.inf`, `amdwin.inf`, `amdfendr.inf`, `amdxe.inf`), registering OpenCL via `regamdcomp.exe` (`-DryRun` supported). |
 | `.\Invoke-DeckAmd.ps1 wu-lock` | **Yes** | Reversible Windows Update blocker (`DenyDeviceIDs`) targeting ONLY Steam Deck GPU PCI IDs (`-Sku Auto\|Oled\|Lcd\|All`); works on both Windows 11 Home & Pro. |
 | `.\Invoke-DeckAmd.ps1 wu-unlock` | **Yes** | Cleanly removes Steam Deck GPU `DenyDeviceIDs` entries while preserving unrelated user policies. |
-| `.\Invoke-DeckAmd.ps1 verify` | No | Verifies active KMD/DriverStore hash, Vari-Bright auto-off, Event Log health, x64/x86 D3D9/11/12/Vulkan/OpenGL, live ADL2 unlocks, OpenCL/sidecar binding, and VCN3 DXVA/AMF. |
+| `.\Invoke-DeckAmd.ps1 verify` | No | Verifies active KMD/DriverStore hash, OLED Brightness3 (`DalBr3SdrSupport=2` + `{db524086...}\brightness` + `PP_VariBrightFeatureEnable != 0` + `WmiMonitorBrightness`), Event Log health, x64/x86 D3D9/11/12/Vulkan/OpenGL, live ADL2 + `ADL2_MMD_Features_Caps`, live OpenCL 2.1 & HIP 6 (`gfx1033`), sidecar binding, and VCN3 DXVA/AMF. |
 | `.\Invoke-DeckAmd.ps1 rollback` | **Yes** | Manual rollback to stock Valve `u0403558.inf` (or `-TargetInf oemXX.inf`). |
 | `.\Invoke-DeckAmd.ps1 check-updates` | No | Checks `drivers.amd.com` for the latest official WHQL `win11-c.exe` Adrenalin release (and optional GitHub Release tag status). |
 | `.\Invoke-DeckAmd.ps1 release` | No | Builds compact prepatched Release ZIPs (`-Sku Oled\|Lcd`, `-BuildUiBundle` for companion `ui.zip`), `SHA256SUMS.txt`, `patch-receipt.json`, `build-manifest.json`, and `release-notes.md`. |
@@ -164,7 +168,7 @@ To target a specific DriverStore INF instead of auto-detecting Valve's stock dri
 
 ## Documentation
 
-- [**Architecture & KMD Patch Deep-Dive (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) — The `25.10.45.xx` vs `26.20.xx` branch split, all 14 KMD patches (incl. Patch #14 VSR) + 7 skipped-site guards, LCD 3-patch mode, Vari-Bright INF auto-off, WHQL sidecar binding, and verified hardware boundaries.
+- [**Architecture & KMD Patch Deep-Dive (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) — The `25.10.45.xx` vs `26.20.xx` branch split, 13 OLED / 2 LCD verified KMD patches + 9 ROCclr OpenCL/HIP 6 patches + opt-in experimental VSR KMD patch, **`DalBr3SdrSupport = 2` OLED Brightness3 / eDP AUX nits fix**, ABM v2.4 safety, WHQL sidecar binding, and verified hardware boundaries.
 - [**Unlocked Features & Hardware Limits (`docs/FEATURES.md`)**](docs/FEATURES.md) — Live-attested capabilities (DX12 Ultimate, Vulkan 1.4 `cooperative_matrix`, FSR 4.1 + OptiScaler, AFMF 2.1, VSR, OpenCL/HIP 6, Noise Suppression, DXVK-GPLAsync, Special K, Windows 11 ACM, complementary BIOS OC/UV) vs. assembly-verified hardware walls.
 - [**Troubleshooting & Recovery (`docs/TROUBLESHOOTING.md`)**](docs/TROUBLESHOOTING.md) — Cold shutdown vs. Code 43, Safe Mode recovery, `wu-lock`/`wu-unlock`, `bind-sidecars`, OLED CRU refresh-rate warning (`60/80/90 Hz` vs. broken `40/45 Hz`), and `qcbtuart.sys` Bluetooth BSOD advisory.
 - [**Security Model (`SECURITY.md`)**](SECURITY.md) — Local per-machine certificate model, upstream verification, and Git-vs-Release separation.

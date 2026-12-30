@@ -16,11 +16,13 @@ param(
     [Alias('Mode')]
     [ValidateSet('Auto', 'Recipe', 'Pattern')]
     [string]$PatchMode = 'Auto',
+    [int]$DriverDateOffsetDays = 1,
     [string]$WorkDir,
     [string]$OutDir,
     [string]$PfxPath,
     [string]$PfxPassword = '',
-    [switch]$DisableVsrUnlock,
+    [switch]$EnableExperimentalVsrKmd,
+    [switch]$DisableComputeUnlock,
     [switch]$SkipSigning,
     [switch]$IncludeUiInstaller,
     [switch]$BuildUiBundle,
@@ -115,6 +117,48 @@ function New-SanitizedReleaseJson {
     }
 }
 
+function ConvertTo-SanitizedComputeReceipt {
+    param([string]$ComputeReceiptRaw)
+    $obj = $ComputeReceiptRaw | ConvertFrom-Json
+    if ($obj.PSObject.Properties.Name -contains 'recipe_path' -and -not [string]::IsNullOrWhiteSpace([string]$obj.recipe_path)) {
+        $obj.recipe_path = 'recipes\' + [IO.Path]::GetFileName([string]$obj.recipe_path)
+    }
+    if ($obj.PSObject.Properties.Name -contains 'source_dir') {
+        $obj.source_dir = 'Packages\Drivers\Display2\WT6A_INF\amdocl'
+    }
+    if ($obj.PSObject.Properties.Name -contains 'output_dir') {
+        $obj.output_dir = 'Display\amdocl'
+    }
+    if ($obj.PSObject.Properties.Name -contains 'files' -and $obj.files) {
+        $fileItems = if ($obj.files -is [System.Collections.IEnumerable] -and -not ($obj.files -is [string])) {
+            @($obj.files)
+        } else {
+            @($obj.files.PSObject.Properties | ForEach-Object { $_.Value })
+        }
+        foreach ($fi in $fileItems) {
+            if ($null -eq $fi) { continue }
+            $fn = if ($fi.PSObject.Properties.Name -contains 'file' -and $fi.file) { [string]$fi.file }
+                  elseif ($fi.PSObject.Properties.Name -contains 'name' -and $fi.name) { [string]$fi.name }
+                  else { $null }
+            foreach ($propName in @('source_path', 'output_path')) {
+                if ($fi.PSObject.Properties.Name -contains $propName -and -not [string]::IsNullOrWhiteSpace([string]$fi.$propName)) {
+                    $leaf = if ($fn) { $fn } else { [IO.Path]::GetFileName([string]$fi.$propName) }
+                    $fi.$propName = if ($propName -eq 'source_path') { "Packages\Drivers\Display2\WT6A_INF\amdocl\$leaf" } else { "Display\amdocl\$leaf" }
+                }
+            }
+            if ($fi.PSObject.Properties.Name -contains 'source' -and $fi.source -and ($fi.source.PSObject.Properties.Name -contains 'path')) {
+                $leaf = if ($fn) { $fn } else { [IO.Path]::GetFileName([string]$fi.source.path) }
+                $fi.source.path = "Packages\Drivers\Display2\WT6A_INF\amdocl\$leaf"
+            }
+            if ($fi.PSObject.Properties.Name -contains 'output' -and $fi.output -and ($fi.output.PSObject.Properties.Name -contains 'path')) {
+                $leaf = if ($fn) { $fn } else { [IO.Path]::GetFileName([string]$fi.output.path) }
+                $fi.output.path = "Display\amdocl\$leaf"
+            }
+        }
+    }
+    return ($obj | ConvertTo-Json -Depth 8)
+}
+
 $builtBundles = @()
 $primaryManifest = $null
 $primaryReceipt = $null
@@ -127,10 +171,12 @@ foreach ($curSku in $skusToBuild) {
     $skuWork = if ($skusToBuild.Count -gt 1) { Join-Path $WorkDir $skuLower } else { $WorkDir }
 
     $buildArgs = @{
-        WorkDir          = $skuWork
-        Sku              = $curSku
-        PatchMode        = $PatchMode
-        DisableVsrUnlock = [bool]$DisableVsrUnlock
+        WorkDir                  = $skuWork
+        Sku                      = $curSku
+        PatchMode                = $PatchMode
+        DriverDateOffsetDays     = $DriverDateOffsetDays
+        EnableExperimentalVsrKmd = [bool]$EnableExperimentalVsrKmd
+        DisableComputeUnlock     = [bool]$DisableComputeUnlock
         Display2Only     = (-not [bool]$IncludeUiInstaller -and -not [bool]$BuildUiBundle)
         SkipSigning      = $doSkipSigning
         AutoBootstrap    = [bool]$AutoBootstrap
@@ -169,6 +215,10 @@ foreach ($curSku in $skusToBuild) {
     }
 
     $san = New-SanitizedReleaseJson -ManifestRaw $manifestRaw -ReceiptRaw $receiptRaw -PayloadDirName ([string]$manifest.PayloadDirName)
+    $computeReceiptSrc = Join-Path $displaySrc 'compute-patch-receipt.json'
+    $sanComputeJson = if (Test-Path -LiteralPath $computeReceiptSrc -PathType Leaf) {
+        ConvertTo-SanitizedComputeReceipt -ComputeReceiptRaw ([IO.File]::ReadAllText($computeReceiptSrc))
+    } else { $null }
 
     # Stage clean Release ZIP directory
     $stageRoot = Join-Path $skuWork 'bundle-stage'
@@ -183,7 +233,7 @@ foreach ($curSku in $skusToBuild) {
     foreach ($f in @(Get-ChildItem -LiteralPath $displaySrc -File -Recurse)) {
         if (-not $IncludeUiInstaller -and $f.Name -ieq 'ccc2_install.exe') { continue }
         $rel = $f.FullName.Substring($displaySrc.Length).TrimStart('\')
-        if ($rel -ieq 'build-manifest.json' -or $rel -ieq 'patch-receipt.json') { continue }
+        if ($rel -ieq 'build-manifest.json' -or $rel -ieq 'patch-receipt.json' -or $rel -ieq 'compute-patch-receipt.json') { continue }
         $dst = Join-Path $stageDisplay $rel
         $parent = Split-Path -Parent $dst
         if (-not (Test-Path -LiteralPath $parent)) { $null = New-Item -ItemType Directory -Path $parent -Force }
@@ -195,6 +245,9 @@ foreach ($curSku in $skusToBuild) {
     }
     [IO.File]::WriteAllText((Join-Path $stageDisplay 'build-manifest.json'), $san.ManifestJson, [Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllText((Join-Path $stageDisplay 'patch-receipt.json'), $san.ReceiptJson, [Text.UTF8Encoding]::new($false))
+    if ($sanComputeJson) {
+        [IO.File]::WriteAllText((Join-Path $stageDisplay 'compute-patch-receipt.json'), $sanComputeJson, [Text.UTF8Encoding]::new($false))
+    }
 
     if ($IncludeUiInstaller) {
         $uiSrc = Join-Path (Join-Path ([string]$manifest.ExtractedRoot) ("Packages\Drivers\Display2\WT6A_INF\$($manifest.PayloadDirName)")) 'ccc2_install.exe'
@@ -237,14 +290,15 @@ foreach ($curSku in $skusToBuild) {
         "QUICK INSTALL (Admin PowerShell 5.1 inside this extracted folder):"
         "  1. Preview checks (no system changes):"
         "       powershell -ExecutionPolicy Bypass -File .\Install-Prepatched.ps1 -DryRun"
-        "  2. Stage & install driver (auto-signs locally if unsigned; add -LockWindowsUpdate to block WU downgrades):"
+        "  2. Stage & install driver (auto-signs locally if unsigned):"
         "       powershell -ExecutionPolicy Bypass -File .\Install-Prepatched.ps1"
         "  3. Perform a FULL COLD SHUTDOWN (do NOT click Restart):"
         "       shutdown /s /t 0"
         "     Wait ~10 seconds after power-off, then press Power to boot Windows."
-        "  4. Bind Microsoft WHQL sidecars (OpenCL + HIP 6 + AMD AI Audio Noise Suppression):"
+        "  4. Bind Microsoft WHQL sidecars (OpenCL + HIP 6 + AMD AI Audio Noise Suppression) & optionally lock WU:"
         "       powershell -ExecutionPolicy Bypass -File .\tools\Sync-Sidecars.ps1"
-        "  5. Verify post-boot health & feature unlocks (FSR 4.1, AMD VSR, Enhanced Sync, AFMF 2.1, Vari-Bright OFF, OpenCL):"
+        "       powershell -ExecutionPolicy Bypass -File .\tools\Set-WuDriverLock.ps1 -Action Lock"
+        "  5. Verify post-boot health & feature unlocks (FSR 4.1, Enhanced Sync, AFMF 2.1, OpenCL 2.1 + HIP 6, DalBr3SdrSupport=2 OLED Brightness3 & DeckLux):"
         "       powershell -ExecutionPolicy Bypass -File .\tools\Verify-PostBoot.ps1 -ManifestPath .\Display\build-manifest.json"
         ""
         "OPTIONAL WINDOWS UPDATE BLOCKER (reversible):"
@@ -275,6 +329,9 @@ foreach ($curSku in $skusToBuild) {
     if ($curSku -eq 'Oled' -or $skusToBuild.Count -eq 1) {
         [IO.File]::WriteAllText((Join-Path $OutDir 'patch-receipt.json'), $san.ReceiptJson, [Text.UTF8Encoding]::new($false))
         [IO.File]::WriteAllText((Join-Path $OutDir 'build-manifest.json'), $san.ManifestJson, [Text.UTF8Encoding]::new($false))
+    }
+    if ($sanComputeJson) {
+        [IO.File]::WriteAllText((Join-Path $OutDir 'compute-patch-receipt.json'), $sanComputeJson, [Text.UTF8Encoding]::new($false))
     }
 
     $builtBundles += [ordered]@{
@@ -470,7 +527,7 @@ Write-Host 'SUCCESS: Adrenalin UI installed, 60 FPS PowerSaver cap cleared, and 
 # 3. Regenerate combined SHA256SUMS.txt across all release assets present in OutDir
 $hashTargets = @(
     Get-ChildItem -LiteralPath $OutDir -File |
-        Where-Object { $_.Name -like 'deck-amd-adrenalin-*.zip' -or $_.Name -like 'patch-receipt*.json' -or $_.Name -like 'build-manifest*.json' } |
+        Where-Object { $_.Name -like 'deck-amd-adrenalin-*.zip' -or $_.Name -like 'patch-receipt*.json' -or $_.Name -like 'build-manifest*.json' -or $_.Name -like 'compute-patch-receipt*.json' } |
         Sort-Object Name
 )
 $sumLines = @()
@@ -494,9 +551,9 @@ $assetBullets = @()
 foreach ($z in $outZips) {
     $zMB = [Math]::Round($z.Length / 1MB, 1)
     if ($z.Name -match '-oled-') {
-        $assetBullets += "- **Steam Deck OLED (${bt}DEV_1435${bt}):** ${bt}$($z.Name)${bt} (${bt}${zMB} MB${bt}) - 14 KMD patches incl. AMD VSR + Vari-Bright auto-off"
+        $assetBullets += "- **Steam Deck OLED (${bt}DEV_1435${bt}):** ${bt}$($z.Name)${bt} (${bt}${zMB} MB${bt}) - 13 verified KMD patches + 9 OpenCL 2.1/HIP 6 compute patches + ${bt}DalBr3SdrSupport=2${bt} (native Windows Brightness3 / eDP AUX nits OLED backlight & DeckLux fix, DMUB ABM v2.4 preserved)"
     } elseif ($z.Name -match '-lcd-') {
-        $assetBullets += "- **Steam Deck LCD (${bt}DEV_163F${bt}):** ${bt}$($z.Name)${bt} (${bt}${zMB} MB${bt}) - 3 KMD patches incl. AMD VSR + Vari-Bright auto-off"
+        $assetBullets += "- **Steam Deck LCD (${bt}DEV_163F${bt}):** ${bt}$($z.Name)${bt} (${bt}${zMB} MB${bt}) - 2 verified KMD patches + 9 OpenCL 2.1/HIP 6 compute patches"
     } elseif ($z.Name -match '-ui\.zip$') {
         $assetBullets += "- **Companion Adrenalin UI + WHQL Sidecar Binder:** ${bt}$($z.Name)${bt} (${bt}${zMB} MB${bt}) - 1-click UI upgrade + OpenCL/HIP 6/Noise Suppression binder"
     } else {
@@ -525,22 +582,23 @@ $notesLines = @(
     "- **Adrenalin Version:** ${bt}${releaseVer}${bt} (${bt}${relVerLabel}${bt})"
     "- **Driver Version / Date:** ${bt}${drvVerLabel}${bt} (${bt}${drvDateLabel}${bt})"
 ) + $kmdDetailLines + @(
-    "- **Unlocked Features:** Native **FSR 4.1 INT8 MLSR**, **AFMF 2.1**, **AMD Video Super Resolution (VSR)**, **Enhanced Sync (${bt}KMD_TurboSyncControl=2${bt})**, **Vari-Bright Auto-Off** (${bt}PP_VariBrightFeatureEnable=0${bt}), **OpenCL + HIP 6 + HIP-RT + AMD AI Noise Suppression** (via WHQL sidecar binder), **DX12 Ultimate (RT 1.1, Mesh Shaders, SM 6.8)**, **Vulkan 1.4 (${bt}VK_KHR_cooperative_matrix${bt})**, ${bt}EnableUlps=0${bt}, ${bt}UMD\ShaderCache=32 00${bt} (Always On)"
+    "- **Verified Live Unlocks & Fixes:** Native **FSR 4.1 INT8 MLSR**, **AFMF 2.1**, **OpenCL 2.1 + AMD HIP 6 (${bt}gfx1033${bt}) GPU Compute**, **Enhanced Sync (${bt}KMD_TurboSyncControl=2${bt})**, **AMD AI Dynamic Audio Noise Suppression** (WHQL sidecar binder), **${bt}DalBr3SdrSupport=2${bt} (native Windows Brightness3 / eDP AUX nits OLED backlight & DeckLux fix + DMUB ABM v2.4 intact)**, **DX12 Ultimate (RT 1.1, Mesh Shaders, SM 6.8)**, **Vulkan 1.4 (${bt}VK_KHR_cooperative_matrix${bt})**, ${bt}EnableUlps=0${bt}, ${bt}UMD\ShaderCache=32 00${bt} (Always On); optional opt-in ${bt}-EnableExperimentalVsrKmd${bt} KMD-side VSR patch when building from source"
     "- **Windows Update Protection:** Built-in reversible ${bt}.\tools\Set-WuDriverLock.ps1 -Action Lock${bt} (blocks WU downgrades on Win11 Home & Pro)"
     ""
     "## Quick Start (Admin PowerShell 5.1)"
     "1. Ensure **Secure Boot is OFF** and **Test-Signing is ON** (${bt}bcdedit /set {current} testsigning on${bt}, reboot once)."
     "2. Extract your SKU bundle (${bt}*-oled-prepatched.zip${bt} or ${bt}*-lcd-prepatched.zip${bt}) and run inside the extracted folder:"
     '   ```powershell'
-    '   .\Install-Prepatched.ps1 -LockWindowsUpdate'
+    '   .\Install-Prepatched.ps1'
     '   ```'
     "3. Perform a **FULL COLD SHUTDOWN** (do **not** click Restart):"
     '   ```powershell'
     '   shutdown /s /t 0'
     '   ```'
-    "4. Power back on manually, bind WHQL sidecars (OpenCL / HIP 6 / AMD Noise Suppression), and verify:"
+    "4. Power back on manually, bind WHQL sidecars (OpenCL / HIP 6 / AMD Noise Suppression), optionally lock Windows Update, and verify:"
     '   ```powershell'
     '   .\tools\Sync-Sidecars.ps1'
+    '   .\tools\Set-WuDriverLock.ps1 -Action Lock'
     '   .\tools\Verify-PostBoot.ps1 -ManifestPath .\Display\build-manifest.json'
     '   ```'
     "5. *(Optional)* Extract ${bt}deck-amd-adrenalin-${releaseVer}-ui.zip${bt} and run ${bt}.\Install-UiBundle.ps1${bt} for matching Adrenalin ${releaseVer} UI."

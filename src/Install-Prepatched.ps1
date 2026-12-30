@@ -70,6 +70,7 @@ $receipt = [ordered]@{
     SignOnly = [bool]$SignOnly
     DisplayRoot = [IO.Path]::GetFullPath($DisplayRoot)
     AutomaticRollbackArmed = $false
+    WuLockDisarmedForBoot = $false
     BundleIntegrity = [ordered]@{}
     LocalSigning = $null
     Preflight = $null
@@ -136,14 +137,35 @@ try {
         $payloadCount++
     }
 
-    # Verify all 5 Microsoft-signed sidecars exist and carry valid Authenticode catalogs
+    # Verify all 5 sidecars (4 Microsoft-signed + amdocl, which may be patched for Van Gogh OpenCL 2.1 / HIP 6)
+    $amdoclPatched = ($manifest.PSObject.Properties.Name -contains 'AmdoclPatched' -and [bool]$manifest.AmdoclPatched)
     foreach ($sc in $SidecarDirs) {
         $scDir = Join-Path $DisplayRoot $sc
-        $scCat = @(Get-ChildItem -LiteralPath $scDir -Filter '*.cat' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
-        if ($scCat.Count -ne 1) { throw "Sidecar catalog missing under $scDir" }
-        $scSig = Get-AuthenticodeSignature -FilePath $scCat[0].FullName
-        if ([string]$scSig.Status -ne 'Valid') {
-            throw "Sidecar $sc catalog failed Authenticode check: $($scSig.Status)"
+        if ($sc -eq 'amdocl' -and $amdoclPatched) {
+            Assert-FileLeaf (Join-Path $scDir 'amdocl.inf') 'Patched amdocl.inf'
+            $oclMeta = $manifest.Sidecars.amdocl
+            $hashBucket = if ($isSigned -and $oclMeta.PSObject.Properties.Name -contains 'SignedDllHashes' -and $oclMeta.SignedDllHashes) {
+                $oclMeta.SignedDllHashes
+            } else {
+                $oclMeta.UnsignedDllHashes
+            }
+            if ($hashBucket) {
+                foreach ($dp in $hashBucket.PSObject.Properties) {
+                    $dllFile = Join-Path $scDir $dp.Name
+                    Assert-FileLeaf $dllFile "Patched amdocl DLL $($dp.Name)"
+                    $actualDllSha = Get-FileSha256 $dllFile
+                    if ($actualDllSha -ne ([string]$dp.Value.Sha256).ToUpperInvariant()) {
+                        throw "Patched amdocl DLL hash mismatch for $($dp.Name): expected $($dp.Value.Sha256), got $actualDllSha"
+                    }
+                }
+            }
+        } else {
+            $scCat = @(Get-ChildItem -LiteralPath $scDir -Filter '*.cat' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+            if ($scCat.Count -ne 1) { throw "Sidecar catalog missing under $scDir" }
+            $scSig = Get-AuthenticodeSignature -FilePath $scCat[0].FullName
+            if ([string]$scSig.Status -ne 'Valid') {
+                throw "Sidecar $sc catalog failed Authenticode check: $($scSig.Status)"
+            }
         }
     }
 
@@ -173,8 +195,15 @@ try {
             Assert-FileLeaf $cerPath 'Signing public .cer'
             $catCheck = Test-CatalogIntegrity -CatalogPath $catPath -PackageDirectory $DisplayRoot -FilePaths $catalogMemberFiles -ExpectedThumbprint ([string]$manifest.SignerThumbprint) -SignToolPath (Find-SignTool)
             $receipt.BundleIntegrity.PreSignedCatalogCheck = $catCheck
+            if ($amdoclPatched) {
+                $oclDir = Join-Path $DisplayRoot 'amdocl'
+                $oclCat = Join-Path $oclDir 'amdocl.cat'
+                Assert-FileLeaf $oclCat 'Signed patched amdocl.cat'
+                $oclMembers = @((Join-Path $oclDir 'amdocl.inf')) + @(Get-InfSourceDisksFiles -InfPath (Join-Path $oclDir 'amdocl.inf') | ForEach-Object { Join-Path $oclDir $_ })
+                $receipt.BundleIntegrity.AmdoclCatalogCheck = Test-CatalogIntegrity -CatalogPath $oclCat -PackageDirectory $oclDir -FilePaths $oclMembers -ExpectedThumbprint ([string]$manifest.SignerThumbprint) -SignToolPath (Find-SignTool)
+            }
         }
-        Write-Host "DRY RUN PASS: Bundle verified ($($manifest.RadeonSoftwareVersion) / $($manifest.DriverVersion), Sku=$manifestSku, Signed=$isSigned, $payloadCount payload files + 5 sidecars)." -ForegroundColor Green
+        Write-Host "DRY RUN PASS: Bundle verified ($($manifest.RadeonSoftwareVersion) / $($manifest.DriverVersion), Sku=$manifestSku, Signed=$isSigned, AmdoclPatched=$amdoclPatched, $payloadCount payload files + 5 sidecars)." -ForegroundColor Green
         if (-not $pre.DeckGpuDetected) { Write-Warning 'Steam Deck GPU (DEV_1435 OLED / DEV_163F LCD) not detected on this host (expected on CI/build machines).' }
         elseif ($pre.DeckSku -ine $manifestSku) { Write-Warning "Host SKU ($($pre.DeckSku)) differs from bundle SKU ($manifestSku)." }
         if (-not $pre.TestSigningOn) { Write-Warning 'Windows TESTSIGNING is OFF on this host (must be ON before actual install).' }
@@ -186,8 +215,8 @@ try {
     # 4. If bundle is unsigned, locally sign with a per-machine certificate now
     $catName = if ($manifestSku -eq 'Lcd') { 'amddecklcd.cat' } else { 'amddeckoled.cat' }
     if (-not $isSigned) {
-        Write-Host 'Unsigned prepatched bundle detected — generating per-machine test-signing cert & catalog locally...' -ForegroundColor Cyan
-        $toolsRoot = Join-Path $PSScriptRoot '.tools'
+        Write-Host 'Unsigned prepatched bundle detected - generating per-machine test-signing cert & catalog locally...' -ForegroundColor Cyan
+        $toolsRoot = Join-Path (Get-DeckRepoRoot) '.tools'
         $doBootstrap = (-not [bool]$NoAutoBootstrap)
         $inf2CatPath = Find-Inf2Cat -ToolsRoot $toolsRoot -AutoBootstrap:$doBootstrap
         if (-not $inf2CatPath) {
@@ -204,6 +233,20 @@ try {
             -Inf2CatPath $inf2CatPath `
             -SignToolPath $signToolPath
 
+        $amdoclSignRes = $null
+        if ($amdoclPatched) {
+            Write-Host 'Locally signing patched amdocl compute sidecar (OpenCL 2.1 + HIP 6)...' -ForegroundColor Cyan
+            $amdoclSignRes = Invoke-SignAmdoclSidecar `
+                -AmdoclDir (Join-Path $DisplayRoot 'amdocl') `
+                -Certificate $cert `
+                -Inf2CatPath $inf2CatPath `
+                -SignToolPath $signToolPath
+            $manifest.Sidecars.amdocl.CatalogSha256 = $amdoclSignRes.CatalogSha256
+            $manifest.Sidecars.amdocl.SignedDllHashes = $amdoclSignRes.SignedDlls
+            $manifest.Sidecars.amdocl.CatalogVerification = $amdoclSignRes.CatalogVerification
+            $manifest.Sidecars.amdocl.FileCount = $amdoclSignRes.MemberCount + 1
+        }
+
         # Update build-manifest.json in place so subsequent verify/install runs see Signed=true
         $manifest.Signed = $true
         $manifest.SignerSubject = $signRes.SignerSubject
@@ -216,7 +259,10 @@ try {
         $manifest.PayloadFiles.'amdkmdag.sys'.Sha256 = $signRes.SignedKmdSha256
         [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
 
-        $receipt.LocalSigning = $signRes
+        $receipt.LocalSigning = [ordered]@{
+            Display = $signRes
+            Amdocl  = $amdoclSignRes
+        }
         $isSigned = $true
         Write-Host "Local signing PASS: cert $($signRes.SignerThumbprint), catalog $($signRes.CatalogSha256) ($($signRes.CatalogVerification.Method))." -ForegroundColor Green
     } else {
@@ -226,6 +272,13 @@ try {
         Assert-FileLeaf $cerPath 'Public .cer'
         $catCheck = Test-CatalogIntegrity -CatalogPath $catPath -PackageDirectory $DisplayRoot -FilePaths $catalogMemberFiles -ExpectedThumbprint ([string]$manifest.SignerThumbprint) -SignToolPath (Find-SignTool)
         $receipt.BundleIntegrity.PreSignedCatalogCheck = $catCheck
+        if ($amdoclPatched) {
+            $oclDir = Join-Path $DisplayRoot 'amdocl'
+            $oclCat = Join-Path $oclDir 'amdocl.cat'
+            Assert-FileLeaf $oclCat 'Signed patched amdocl.cat'
+            $oclMembers = @((Join-Path $oclDir 'amdocl.inf')) + @(Get-InfSourceDisksFiles -InfPath (Join-Path $oclDir 'amdocl.inf') | ForEach-Object { Join-Path $oclDir $_ })
+            $receipt.BundleIntegrity.AmdoclCatalogCheck = Test-CatalogIntegrity -CatalogPath $oclCat -PackageDirectory $oclDir -FilePaths $oclMembers -ExpectedThumbprint ([string]$manifest.SignerThumbprint) -SignToolPath (Find-SignTool)
+        }
     }
 
     if ($SignOnly) {
@@ -270,16 +323,23 @@ try {
         $rw.Close()
     }
 
-    # Verify KMD & CAT Authenticode now that cert is trusted
-    foreach ($chk in @($kmdPath, (Join-Path $DisplayRoot ([string]$manifest.Catalog.Name)))) {
+    # Verify KMD, CAT, and patched amdocl.cat Authenticode now that cert is trusted
+    $postTrustList = @($kmdPath, (Join-Path $DisplayRoot ([string]$manifest.Catalog.Name)))
+    if ($amdoclPatched) {
+        $postTrustList += (Join-Path $DisplayRoot 'amdocl\amdocl.cat')
+    }
+    foreach ($chk in $postTrustList) {
         $sig = Get-AuthenticodeSignature -FilePath $chk
         if ([string]$sig.Status -ne 'Valid') {
             throw "Post-trust Authenticode check failed for $chk`: $($sig.Status)"
         }
     }
 
-    # 7-9. Pause WU GPU lock (if armed), stage 5 Microsoft-signed sidecars, and run DIIRFLAG_INSTALL_AS_SET
+    # 7-9. Disarm Windows Update GPU lock across the pending cold boot so PnP can activate
+    #      the new driver cleanly (re-arm only if staging fails; user re-arms post-boot).
     $wuToken = Suspend-WuDriverLock
+    $receipt.WuLockDisarmedForBoot = [bool]$wuToken.WasLocked
+    $stagedOk = $false
     try {
         foreach ($sc in $SidecarDirs) {
             $scDir = Join-Path $DisplayRoot $sc
@@ -319,17 +379,10 @@ public static class DeckPrepatchedNewDev {
         if (-not $ok) {
             throw "DiInstallDriverW(DIIRFLAG_INSTALL_AS_SET) failed with Win32 error $win32Err."
         }
+        $stagedOk = $true
     } finally {
-        Resume-WuDriverLock -Token $wuToken
-    }
-
-    if ($LockWindowsUpdate) {
-        $wuLockScript = Join-Path $toolsDir 'Set-WuDriverLock.ps1'
-        if (-not (Test-Path -LiteralPath $wuLockScript -PathType Leaf)) {
-            $wuLockScript = Join-Path $PSScriptRoot 'Set-WuDriverLock.ps1'
-        }
-        if (Test-Path -LiteralPath $wuLockScript -PathType Leaf) {
-            $null = & $wuLockScript -Action Lock -Sku $manifestSku
+        if (-not $stagedOk) {
+            Resume-WuDriverLock -Token $wuToken
         }
     }
 
@@ -339,8 +392,13 @@ public static class DeckPrepatchedNewDev {
     Write-Host "Receipt: $ReceiptPath" -ForegroundColor Cyan
     Write-Host 'IMPORTANT: Perform a FULL COLD SHUTDOWN (power completely off, then power on manually).' -ForegroundColor Yellow
     Write-Host '           Do NOT use warm Restart - AMD 25.10 KMDs require a cold power cycle.' -ForegroundColor Yellow
-    Write-Host '           After cold boot, bind WHQL sidecars & verify:' -ForegroundColor Cyan
+    if ($receipt.WuLockDisarmedForBoot -or $LockWindowsUpdate) {
+        Write-Host '           NOTE: Windows Update GPU lock (DenyDeviceIDs) is left DISARMED across the cold boot so PnP can activate the new driver.' -ForegroundColor Yellow
+        Write-Host '           Re-arm it AFTER cold boot via: .\tools\Set-WuDriverLock.ps1 -Action Lock' -ForegroundColor Yellow
+    }
+    Write-Host '           After cold boot, bind WHQL sidecars, optionally lock WU, & verify:' -ForegroundColor Cyan
     Write-Host '             .\tools\Sync-Sidecars.ps1' -ForegroundColor Cyan
+    Write-Host '             .\tools\Set-WuDriverLock.ps1 -Action Lock' -ForegroundColor Cyan
     Write-Host '             .\tools\Verify-PostBoot.ps1 -ManifestPath .\Display\build-manifest.json' -ForegroundColor Cyan
 
     if (-not $NoShutdownPrompt) {

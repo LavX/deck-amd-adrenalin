@@ -934,3 +934,88 @@ function Invoke-SignDisplayPackage {
         CatalogVerification = $catVerify
     }
 }
+
+function Invoke-SignAmdoclSidecar {
+    param(
+        [Parameter(Mandatory)][string]$AmdoclDir,
+        [Parameter(Mandatory)][Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
+        [Parameter(Mandatory)][string]$Inf2CatPath,
+        [string]$SignToolPath,
+        [string]$InfName = 'amdocl.inf',
+        [string]$CatalogName = 'amdocl.cat',
+        [string[]]$PatchedDllNames = @('amdocl64.dll', 'amdocl32.dll', 'amdhip64_6.dll')
+    )
+    $infPath = Join-Path $AmdoclDir $InfName
+    $catPath = Join-Path $AmdoclDir $CatalogName
+    Assert-FileLeaf $infPath 'amdocl sidecar INF'
+    Assert-FileLeaf $Inf2CatPath 'Inf2Cat.exe'
+
+    # Sign patched compute DLLs first so Inf2Cat hashes the final signed binaries
+    $signedDlls = [ordered]@{}
+    foreach ($dllName in $PatchedDllNames) {
+        $dllPath = Join-Path $AmdoclDir $dllName
+        if (Test-Path -LiteralPath $dllPath -PathType Leaf) {
+            Invoke-SignDriverFile -FilePath $dllPath -Certificate $Certificate -SignToolPath $SignToolPath
+            $signedDlls[$dllName] = [ordered]@{
+                Bytes  = (Get-Item -LiteralPath $dllPath).Length
+                Sha256 = Get-FileSha256 $dllPath
+            }
+        }
+    }
+
+    $expectedMembers = @(Get-InfSourceDisksFiles -InfPath $infPath)
+    $shortTempBase = Join-Path $env:TEMP ('dka-ocl-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+    try {
+        if ($shortTempBase.Length -gt 80) {
+            $shortTempBase = Join-Path ([IO.Path]::GetPathRoot($AmdoclDir)) ('dka-ocl-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        }
+        $null = New-Item -ItemType Directory -Path $shortTempBase -Force
+
+        $srcVol = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($infPath))
+        $tmpVol = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($shortTempBase))
+        $sameVol = ($srcVol -ieq $tmpVol)
+
+        foreach ($fn in (@($InfName) + $expectedMembers)) {
+            $sf = Join-Path $AmdoclDir $fn
+            Assert-FileLeaf $sf "amdocl catalog member $fn"
+            $df = Join-Path $shortTempBase $fn
+            if ($sameVol) {
+                $null = New-Item -ItemType HardLink -Path $df -Target $sf
+            } else {
+                Copy-Item -LiteralPath $sf -Destination $df -Force
+            }
+        }
+
+        $saved = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $inf2CatOut = @(& $Inf2CatPath ("/driver:{0}" -f $shortTempBase) /os:10_X64 /uselocaltime 2>&1 | ForEach-Object { "$_" })
+            $inf2CatCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $saved
+        }
+        $workCat = Join-Path $shortTempBase $CatalogName
+        if ($inf2CatCode -ne 0 -or -not (Test-Path -LiteralPath $workCat -PathType Leaf)) {
+            throw "Inf2Cat.exe failed for amdocl sidecar ($inf2CatCode): $($inf2CatOut -join ' | ')"
+        }
+
+        Invoke-SignDriverFile -FilePath $workCat -Certificate $Certificate -SignToolPath $SignToolPath
+        $catVerify = Test-CatalogIntegrity -CatalogPath $workCat -PackageDirectory $shortTempBase -ExpectedThumbprint $Certificate.Thumbprint -SignToolPath $SignToolPath
+        Copy-Item -LiteralPath $workCat -Destination $catPath -Force
+    } finally {
+        if (Test-Path -LiteralPath $shortTempBase) {
+            Remove-Item -LiteralPath $shortTempBase -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    return [ordered]@{
+        CatalogPath = $catPath
+        CatalogSha256 = Get-FileSha256 $catPath
+        CatalogBytes = (Get-Item -LiteralPath $catPath).Length
+        MemberCount = $expectedMembers.Count + 1
+        SignedDlls = $signedDlls
+        SignerSubject = $Certificate.Subject
+        SignerThumbprint = $Certificate.Thumbprint
+        CatalogVerification = $catVerify
+    }
+}

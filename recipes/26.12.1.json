@@ -28,22 +28,14 @@
     "source_sha256": "3C8CE8CC5CA8E99F81137D686C27287DDB307C57874E0D038CC3826D7F5590B1",
     "source_pe_checksum": "0x0620F951",
     "expected_unsigned_size": 102740992,
-    "expected_unsigned_sha256": "002AA953E86C4EF11FD85EDBA72673B7F17575DEED6AD05986D63EF8540022C7",
-    "expected_unsigned_pe_checksum": "0x06205D04",
+    "expected_unsigned_sha256": "2F930BA39BAB417DCA3B3C40276D717DBDCBD2AD60A6983D769207A0F81F3E55",
+    "expected_unsigned_pe_checksum": "0x062032F0",
     "body_0x163f_before": 18,
     "body_0x163f_after": 7,
     "body_0x1435_before": 25,
     "body_0x1435_after": 36,
     "variants": {
-      "oled_vsr": {
-        "sku": "Oled",
-        "vsr_unlock": true,
-        "patch_count": 14,
-        "size": 102740992,
-        "pe_checksum": "0x06205D04",
-        "sha256": "002AA953E86C4EF11FD85EDBA72673B7F17575DEED6AD05986D63EF8540022C7"
-      },
-      "oled_no_vsr": {
+      "oled_default": {
         "sku": "Oled",
         "vsr_unlock": false,
         "patch_count": 13,
@@ -51,21 +43,29 @@
         "pe_checksum": "0x062032F0",
         "sha256": "2F930BA39BAB417DCA3B3C40276D717DBDCBD2AD60A6983D769207A0F81F3E55"
       },
-      "lcd_vsr": {
-        "sku": "Lcd",
+      "oled_vsr_exp": {
+        "sku": "Oled",
         "vsr_unlock": true,
-        "patch_count": 3,
+        "patch_count": 14,
         "size": 102740992,
-        "pe_checksum": "0x06208362",
-        "sha256": "8977A7941D1F621E1AD7471C0A5ED39F82940BAD8536C347E8C3B3CECA487108"
+        "pe_checksum": "0x06205D04",
+        "sha256": "002AA953E86C4EF11FD85EDBA72673B7F17575DEED6AD05986D63EF8540022C7"
       },
-      "lcd_no_vsr": {
+      "lcd_default": {
         "sku": "Lcd",
         "vsr_unlock": false,
         "patch_count": 2,
         "size": 102740992,
         "pe_checksum": "0x0620594E",
         "sha256": "721D72672349F41599B17CFBEA4C8271FEA1BE116388B86655CDAC6F71FD8E77"
+      },
+      "lcd_vsr_exp": {
+        "sku": "Lcd",
+        "vsr_unlock": true,
+        "patch_count": 3,
+        "size": 102740992,
+        "pe_checksum": "0x06208362",
+        "sha256": "8977A7941D1F621E1AD7471C0A5ED39F82940BAD8536C347E8C3B3CECA487108"
       }
     }
   },
@@ -270,6 +270,7 @@
       "name": "vsr_vangogh_unlock",
       "skus": ["Oled", "Lcd"],
       "optional_group": "vsr",
+      "opt_in": true,
       "section": ".text",
       "offset": "0x00199A7E",
       "va": "0x14019A07E",
@@ -279,7 +280,7 @@
       "guard_bytes": "8D 86 6A FF FF FF A9 FB FF FF FF 74 10 41 8D 86 00 E7 FF FF 83 F8 01 0F 87 8E 00 00 00 48 8B 13",
       "before_disasm": "ja 0x14019a112",
       "after_disasm": "nop ; nop ; nop ; nop ; nop ; nop",
-      "purpose": "Bypass APU allowlist rejection in KMD_VideoUpscaleSupport factory (0x140199F40) so Van Gogh RDNA 2 instantiates AMD Video Super Resolution (VideoUpscale)."
+      "purpose": "Experimental opt-in (-EnableExperimentalVsrKmd): bypass APU allowlist rejection in KMD_VideoUpscaleSupport factory (0x140199F40) so Van Gogh RDNA 2 instantiates KMD VIDEOUPSCALE object 0xBEBE00E9 (escape 0x06003703); amdxx64.dll UMD still independently masks ADL2_MMD_Features_Caps (escape 0x06003603) bit 0 off on Van Gogh."
     }
   ],
   "skipped_0x163f_sites": [
@@ -332,5 +333,155 @@
       "bytes": "3F 16 00 00",
       "reason": "DC register offset array #4 (163F/1620/161F/161C)"
     }
-  ]
+  ],
+  "compute": {
+    "relative_dir": "Packages\\Drivers\\Display2\\WT6A_INF\\amdocl",
+    "target_asic": "Pal::AsicRevision::VanGogh (#41 / 0x29 / gfx1033)",
+    "files": [
+      {
+        "file_name": "amdocl64.dll",
+        "arch": "x64",
+        "source_size": 14175896,
+        "source_sha256": "79A5A0B56AF0B179FD413D6F4DD6666F155C5D54FC980FDBCD76C2B0D21C1753",
+        "source_pe_checksum": "0x00D86FE1",
+        "expected_unsigned_size": 14146048,
+        "expected_unsigned_sha256": "F10438BD7B4BC370CE8C064DB5157FE2ABE3F0665C873EE0FDDA80FFBE3324AA",
+        "expected_unsigned_pe_checksum": "0x00D89D5B",
+        "patches": [
+          {
+            "id": 1,
+            "name": "PalAsicMap[0] VanGogh gfx1033 (palRev=41)",
+            "section": ".rdata",
+            "offset": "0x006156A0",
+            "va": "0x1806168A0",
+            "before": "08 00 00 00 00 00 00 00 01 00 00 00 03 00 00 00 20 6D 61 80 01 00 00 00 0E 00 00 00 00 00 00 00",
+            "after": "0A 00 00 00 03 00 00 00 03 00 00 00 09 00 00 00 30 EC 60 80 01 00 00 00 29 00 00 00 00 00 00 00",
+            "guard_offset": "0x00615698",
+            "guard_bytes": "4A 00 00 00 02 02 02 02 08 00 00 00 00 00 00 00 01 00 00 00 03 00 00 00 20 6D 61 80 01 00 00 00 0E 00 00 00 00 00 00 00 08 00 00 00 00 00 00 00",
+            "purpose": "Repurpose unused GCN3 Carrizo slot in PalAsicMap to map Pal::AsicRevision::VanGogh (#41 / 0x29) to gfx1033 (ASLR-safe DIR64 .reloc at RVA 0x6168B0)."
+          },
+          {
+            "id": 2,
+            "name": "Isa[gfx1033].runtimePalSupported",
+            "section": ".rdata",
+            "offset": "0x0060CE91",
+            "va": "0x18060E091",
+            "before": "00",
+            "after": "01",
+            "guard_offset": "0x0060CE89",
+            "guard_bytes": "EC 60 80 01 00 00 00 01 00 00 00 0A 00 00 00 03 00",
+            "purpose": "Enable runtimePalSupported flag on the existing gfx1033 amd::Isa entry (only gfx103x entry set to 0)."
+          },
+          {
+            "id": 3,
+            "name": "pal::Settings::create switch[rev=41]",
+            "section": ".text",
+            "offset": "0x0011D4FF",
+            "va": "0x18011E0FF",
+            "before": "07",
+            "after": "05",
+            "guard_offset": "0x0011D4F7",
+            "guard_bytes": "04 07 04 05 05 05 05 07 07 07 07 06 06 06 05 07 07",
+            "purpose": "Route Pal::AsicRevision::VanGogh (#41, slot 0x23) to the gfx103x case (5) instead of default failure (7)."
+          }
+        ]
+      },
+      {
+        "file_name": "amdocl32.dll",
+        "arch": "x86",
+        "source_size": 12973208,
+        "source_sha256": "476AC7DA3FCD44533C2A0474AF458FF82209FB8B9035918DE327E67076900616",
+        "source_pe_checksum": "0x00C6C4D1",
+        "expected_unsigned_size": 12943360,
+        "expected_unsigned_sha256": "BB2A69A9BC1F39258853EDC35613172196D6318E935C0604F013A6BAA8E19E65",
+        "expected_unsigned_pe_checksum": "0x00C59DC7",
+        "patches": [
+          {
+            "id": 1,
+            "name": "PalAsicMap[0] VanGogh gfx1033 (palRev=41)",
+            "section": ".rdata",
+            "offset": "0x0058DB90",
+            "va": "0x1058EB90",
+            "before": "08 00 00 00 00 00 00 00 01 00 00 00 03 00 00 00 F0 EE 58 10 0E 00 00 00",
+            "after": "0A 00 00 00 03 00 00 00 03 00 00 00 09 00 00 00 CC 7D 58 10 29 00 00 00",
+            "guard_offset": "0x0058DB88",
+            "guard_bytes": "4A 00 00 00 02 02 02 02 08 00 00 00 00 00 00 00 01 00 00 00 03 00 00 00 F0 EE 58 10 0E 00 00 00 08 00 00 00 00 00 00 00",
+            "purpose": "Repurpose unused GCN3 Carrizo slot in PalAsicMap to map Pal::AsicRevision::VanGogh (#41 / 0x29) to gfx1033 (ASLR-safe HIGHLOW .reloc at RVA 0x58EBA0)."
+          },
+          {
+            "id": 2,
+            "name": "Isa[gfx1033].runtimePalSupported",
+            "section": ".rdata",
+            "offset": "0x005862F9",
+            "va": "0x105872F9",
+            "before": "00",
+            "after": "01",
+            "guard_offset": "0x005862F1",
+            "guard_bytes": "7D 58 10 CC 7D 58 10 01 00 00 00 0A 00 00 00 03 00",
+            "purpose": "Enable runtimePalSupported flag on the existing gfx1033 amd::Isa entry (only gfx103x entry set to 0)."
+          },
+          {
+            "id": 3,
+            "name": "pal::Settings::create switch[rev=41]",
+            "section": ".text",
+            "offset": "0x00102007",
+            "va": "0x10102C07",
+            "before": "07",
+            "after": "05",
+            "guard_offset": "0x00101FFF",
+            "guard_bytes": "04 07 04 05 05 05 05 07 07 07 07 06 06 06 05 07 07",
+            "purpose": "Route Pal::AsicRevision::VanGogh (#41, slot 0x23) to the gfx103x case (5) instead of default failure (7)."
+          }
+        ]
+      },
+      {
+        "file_name": "amdhip64_6.dll",
+        "arch": "x64",
+        "source_size": 17906336,
+        "source_sha256": "F126892F8DEB824C5B06C2FA1A62605FC692AA04447000EF39BA87B86C8DCC4B",
+        "source_pe_checksum": "0x0111C56D",
+        "expected_unsigned_size": 17876480,
+        "expected_unsigned_sha256": "E381018614568F3AB97F54159FD200B1137ED6AE3C747E15F0DAFD15A3FCC27D",
+        "expected_unsigned_pe_checksum": "0x01114DED",
+        "patches": [
+          {
+            "id": 1,
+            "name": "PalAsicMap[0] VanGogh gfx1033 (palRev=41)",
+            "section": ".rdata",
+            "offset": "0x0094AFC0",
+            "va": "0x18094BDC0",
+            "before": "08 00 00 00 00 00 00 00 01 00 00 00 03 00 00 00 F8 C3 94 80 01 00 00 00 0E 00 00 00 00 00 00 00",
+            "after": "0A 00 00 00 03 00 00 00 03 00 00 00 09 00 00 00 50 3A 93 80 01 00 00 00 29 00 00 00 00 00 00 00",
+            "guard_offset": "0x0094AFB8",
+            "guard_bytes": "4A 00 00 00 02 02 02 02 08 00 00 00 00 00 00 00 01 00 00 00 03 00 00 00 F8 C3 94 80 01 00 00 00 0E 00 00 00 00 00 00 00 08 00 00 00 00 00 00 00",
+            "purpose": "Repurpose unused GCN3 Carrizo slot in PalAsicMap to map Pal::AsicRevision::VanGogh (#41 / 0x29) to gfx1033 (ASLR-safe DIR64 .reloc at RVA 0x94BDD0)."
+          },
+          {
+            "id": 2,
+            "name": "Isa[gfx1033].runtimePalSupported",
+            "section": ".rdata",
+            "offset": "0x009443D1",
+            "va": "0x1809451D1",
+            "before": "00",
+            "after": "01",
+            "guard_offset": "0x009443C9",
+            "guard_bytes": "3A 93 80 01 00 00 00 01 00 00 00 0A 00 00 00 03 00",
+            "purpose": "Enable runtimePalSupported flag on the existing gfx1033 amd::Isa entry (only gfx103x entry set to 0)."
+          },
+          {
+            "id": 3,
+            "name": "pal::Settings::create switch[rev=41]",
+            "section": ".text",
+            "offset": "0x0041F18F",
+            "va": "0x18041FD8F",
+            "before": "07",
+            "after": "05",
+            "guard_offset": "0x0041F187",
+            "guard_bytes": "04 07 04 05 05 05 05 07 07 07 07 06 06 06 05 07 07",
+            "purpose": "Route Pal::AsicRevision::VanGogh (#41, slot 0x23) to the gfx103x case (5) instead of default failure (7)."
+          }
+        ]
+      }
+    ]
+  }
 }

@@ -68,7 +68,7 @@ Windows Update may silently downgrade your custom `26.12.1` driver back to Valve
 .\Invoke-DeckAmd.ps1 wu-unlock
 ```
 - Uses `HKLM\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions\DenyDeviceIDs` strictly for Steam Deck GPU PCI IDs (`DEV_1435` / `DEV_163F`), so all other Windows and driver updates continue normally.
-- `Invoke-DeckAmd.ps1 install`, `Install-Prepatched.ps1`, and `rollback` **automatically pause and re-arm** the WU GPU lock during installation so you never lock yourself out of future updates.
+- `Invoke-DeckAmd.ps1 install` and `Install-Prepatched.ps1` **automatically disarm** any active `wu-lock` across the pending cold boot so Windows PnP can cleanly activate the new driver; re-arm `.\Invoke-DeckAmd.ps1 wu-lock` once you boot into the new driver. (`rollback` also disarms the lock automatically.)
 
 ### Alternative Global Policy (Optional)
 If you also want to stop Windows Update from bundling *any* drivers in quality updates:
@@ -84,14 +84,14 @@ Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
 
 **Symptom:** `clinfo` / GPU compute apps report `CL_PLATFORM_NOT_FOUND_KHR (-1001)`, or AMD Dynamic Audio Noise Suppression is unavailable in Adrenalin.
 
-**Cause:** Windows left `SWC\AMDOCL*` bound to Valve's older `32.0.11002.3007` sidecar or left `SWC\AMDFDANS*` on Microsoft's inbox `c_swcomponent.inf`.
+**Cause:** Stock AMD ROCclr omits `Pal::AsicRevision::VanGogh` (`#41` / `gfx1033`), or Windows left `SWC\AMDOCL*` bound to Valve's older `32.0.11002.3007` sidecar and `SWC\AMDFDANS*` on Microsoft's inbox `c_swcomponent.inf`.
 
 **Fix (Admin PowerShell 5.1):**
 ```powershell
 .\Invoke-DeckAmd.ps1 bind-sidecars
 ```
-*(Or run `.\Install-UiBundle.ps1` from the companion `ui.zip` Release bundle, which binds WHQL sidecars automatically.)*  
-Verify afterward with `.\Invoke-DeckAmd.ps1 verify` — it checks live OpenCL platform/CUs and `AMDOCL`/`AMDFDANS` sidecar versions.
+*(Or run `.\Install-UiBundle.ps1` from the companion `ui.zip` Release bundle, which binds our patched OpenCL 2.1 + HIP 6 `amdocl.inf` and WHQL `amdfdans.inf` automatically.)*  
+Verify afterward with `.\Invoke-DeckAmd.ps1 verify` — it checks live **OpenCL 2.1 (`gfx1033`)**, **AMD HIP 6 (`amdhip64_6.dll`)**, and `AMDOCL`/`AMDFDANS` sidecar versions.
 
 ---
 
@@ -104,7 +104,18 @@ Verify afterward with `.\Invoke-DeckAmd.ps1 verify` — it checks live OpenCL pl
 2. To get tear-free 40 FPS or 45 FPS frame pacing:
    - Lock **40 FPS at `80 Hz`** (via Radeon Chill or RTSS), **or**
    - Lock **45 FPS at `90 Hz`** (or pair **45 FPS Chill + AFMF 2.1** for smooth 90 Hz output!).
-3. **OLED Color Accuracy:** `v1.1.0` disables **AMD Vari-Bright** automatically via INF (`PP_VariBrightFeatureEnable=0`, `DALRULE_DISABLEVARIBRIGHTBYDEFAULT=1`). To clamp wide-gamut DCI-P3 desktop oversaturation, enable **Windows 11 Auto Color Management (ACM)** under *Settings → System → Display → Color profile*, or assign a calibrated Samsung OLED `.icc` profile via `colorcpl`.
+3. **CRITICAL — OLED Brightness Slider / `DeckLux` & Vari-Bright Recovery:**
+   - **Native OLED Brightness3 (`DalBr3SdrSupport = 2`):** AMD `25.10.45.xx` defaults `DalBr3SdrSupport` to `0` on Van Gogh, disabling WDDM Brightness3 eDP AUX nits control (`{db524086-ba90-4e1e-be42-894e94ecf289}\brightness`). Our `amddeckoled.inf` bakes in **`DalBr3SdrSupport = 2`**, restoring Valve `11002`'s exact `DalBrightnessDDI = 3` + `DalNitsBasedBrightness = 1` behavior for physical OLED brightness (`6–496 nits`) and **`DeckLux`**!
+   - **NEVER set `PP_VariBrightFeatureEnable = 0` or `DALRULE_DISABLEVARIBRIGHTBYDEFAULT = 1`** in the display adapter registry (`HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000`)! On Steam Deck OLED (`VLV3003` / `ANX7530 U`), `PP_VariBrightFeatureEnable = 0` disables Van Gogh's **DMUB ABM v2.4** hardware backlight controller, breaking physical brightness and `DeckLux`.
+   - **Quick Recovery (if physical brightness slider or `DeckLux` stops responding on an older build):**
+     ```powershell
+     $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000'
+     Set-ItemProperty -Path $key -Name 'DalBr3SdrSupport' -Type DWord -Value 2
+     Remove-ItemProperty -Path $key -Name 'PP_VariBrightFeatureEnable','DALRULE_DISABLEVARIBRIGHTBYDEFAULT' -ErrorAction SilentlyContinue
+     ```
+     Then perform a **full cold shutdown** (`shutdown /s /t 0`). `Verify-PostBoot.ps1` actively checks `DalBr3SdrSupport == 2`, `{db524086...}\brightness`, `PP_VariBrightFeatureEnable != 0`, and `WmiMonitorBrightness`.
+   - If you want to adjust Vari-Bright safely, toggle it **only inside AMD Software: Adrenalin Edition → Gaming → Display**.
+   - To clamp wide-gamut DCI-P3 desktop oversaturation, enable **Windows 11 Auto Color Management (ACM)** under *Settings → System → Display → Color profile*, or assign a calibrated Samsung OLED `.icc` profile via `colorcpl`.
 
 ---
 

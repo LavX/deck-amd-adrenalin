@@ -5,10 +5,10 @@
 .EXAMPLE
     .\Invoke-DeckAmd.ps1 doctor
     .\Invoke-DeckAmd.ps1 build -AutoBootstrap
-    .\Invoke-DeckAmd.ps1 install -LockWindowsUpdate
+    .\Invoke-DeckAmd.ps1 install
     .\Invoke-DeckAmd.ps1 bind-sidecars
-    .\Invoke-DeckAmd.ps1 ui -FetchUi -DisablePowerSaverCap
     .\Invoke-DeckAmd.ps1 wu-lock
+    .\Invoke-DeckAmd.ps1 ui -FetchUi -DisablePowerSaverCap
     .\Invoke-DeckAmd.ps1 verify
     .\Invoke-DeckAmd.ps1 rollback
     .\Invoke-DeckAmd.ps1 clean
@@ -42,12 +42,12 @@ function Show-Usage {
     Write-Host '  check-updates  Query official AMD Adrenalin WHQL releases (and optionally check GitHub Releases)'
     Write-Host '  build          Download/extract AMD installer, patch KMD (-Sku Auto|Oled|Lcd), build INF & sign catalog'
     Write-Host '  release        Build self-contained OLED/LCD prepatched ZIPs + optional -BuildUiBundle UI ZIP + checksums'
-    Write-Host '  install        [Admin] Trust cert, stage sidecars, install via DIIRFLAG_INSTALL_AS_SET (-LockWindowsUpdate)'
-    Write-Host '  bind-sidecars  [Admin] Bind WHQL AMDOCL (OpenCL + HIP 6) & AMDFDANS (AMD AI Noise Suppression) sidecars'
-    Write-Host '  wu-lock        [Admin] Block Windows Update from downgrading the Steam Deck GPU driver (reversible)'
+    Write-Host '  install        [Admin] Trust cert, stage sidecars, install via DIIRFLAG_INSTALL_AS_SET (disarms wu-lock for boot)'
+    Write-Host '  bind-sidecars  [Admin] Bind patched AMDOCL (OpenCL 2.1 + HIP 6) & WHQL AMDFDANS (AI Noise Suppression)'
+    Write-Host '  wu-lock        [Admin] Block Windows Update from downgrading the Steam Deck GPU driver (run post-boot)'
     Write-Host '  wu-unlock      [Admin] Remove the Steam Deck GPU Windows Update DenyDeviceIDs lock'
     Write-Host '  ui             [Admin] Install official Adrenalin UI (-FetchUi, -DisablePowerSaverCap)'
-    Write-Host '  verify         Read-only post-boot check: 10/10 3D APIs, ADL2/VSR/OpenCL, VCN3 AMF/DXVA, Event Log'
+    Write-Host '  verify         Read-only post-boot check: 10/10 3D APIs, ADL2/OpenCL/HIP 6, brightness/ABM, VCN3, Event Log'
     Write-Host '  rollback       [Admin] Manual rollback to stock Valve display driver (or -TargetInf oemXX.inf)'
     Write-Host '  clean          Remove temporary .work\ build artifacts (leaves installed driver & cert intact)'
     Write-Host ''
@@ -98,6 +98,60 @@ function Get-OledBluetoothAdvisory {
     return [ordered]@{ Status = 'OK'; Detail = 'No vulnerable stock qcbtuart.sys 1.0.0.14 detected' }
 }
 
+function Get-DoctorComputeSummary {
+    $oclDll = Join-Path "$env:SystemRoot\System32" 'OpenCL.dll'
+    $hipDll = Join-Path "$env:SystemRoot\System32" 'amdhip64_6.dll'
+    $oclText = 'OpenCL.dll missing'
+    $hipText = 'amdhip64_6.dll not installed'
+    $ok = $false
+    if ((Test-Path -LiteralPath $oclDll -PathType Leaf) -or (Test-Path -LiteralPath $hipDll -PathType Leaf)) {
+        if (-not ('DeckDoctorComputeProbe' -as [type])) {
+            $cs = @'
+using System;
+using System.Runtime.InteropServices;
+public static class DeckDoctorComputeProbe {
+    [DllImport("OpenCL.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int clGetPlatformIDs(uint n, [Out] IntPtr[] p, out uint cnt);
+    [DllImport("OpenCL.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int clGetDeviceIDs(IntPtr plat, ulong dt, uint n, IntPtr devs, out uint cnt);
+    [DllImport("amdhip64_6.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern int hipGetDeviceCount(out int count);
+}
+'@
+            try { Add-Type -TypeDefinition $cs -ErrorAction Stop } catch {}
+        }
+        if ('DeckDoctorComputeProbe' -as [type]) {
+            if (Test-Path -LiteralPath $oclDll -PathType Leaf) {
+                try {
+                    [uint32]$np = 0
+                    $rc = [DeckDoctorComputeProbe]::clGetPlatformIDs(0, $null, [ref]$np)
+                    if ($rc -eq 0 -and $np -gt 0) {
+                        $plats = New-Object IntPtr[] $np
+                        $null = [DeckDoctorComputeProbe]::clGetPlatformIDs($np, $plats, [ref]$np)
+                        [uint32]$nd = 0
+                        $drc = [DeckDoctorComputeProbe]::clGetDeviceIDs($plats[0], [uint64]4, 0, [IntPtr]::Zero, [ref]$nd)
+                        $oclText = if ($drc -eq 0 -and $nd -gt 0) { "OpenCL=$nd GPU(s)" } else { "OpenCL=0 GPU (rc=$drc)" }
+                        if ($drc -eq 0 -and $nd -gt 0) { $ok = $true }
+                    } else {
+                        $oclText = "OpenCL=0 platforms (rc=$rc)"
+                    }
+                } catch { $oclText = 'OpenCL=probe error' }
+            }
+            if (Test-Path -LiteralPath $hipDll -PathType Leaf) {
+                try {
+                    [int]$hc = 0
+                    $hrc = [DeckDoctorComputeProbe]::hipGetDeviceCount([ref]$hc)
+                    $hipText = if ($hrc -eq 0 -and $hc -gt 0) { "HIP6=$hc GPU(s)" } else { "HIP6=0 GPU (rc=$hrc)" }
+                } catch { $hipText = 'HIP6=probe error' }
+            }
+        }
+    }
+    return [ordered]@{
+        Status = if ($ok) { 'OK' } else { 'INFO' }
+        Detail = "$oclText; $hipText"
+    }
+}
+
 function Invoke-Doctor {
     $pre = Get-SystemPreflight
     $sevenZip = Find-SevenZip
@@ -106,6 +160,7 @@ function Invoke-Doctor {
     $wuLock = Get-WuDriverLockState
     $sidecarSummary = Get-DoctorSidecarSummary
     $btAdv = Get-OledBluetoothAdvisory
+    $computeAdv = Get-DoctorComputeSummary
 
     $oclReg = $null
     if ($pre.Gpu -and $pre.Gpu.DriverKey) {
@@ -130,6 +185,7 @@ function Invoke-Doctor {
         [pscustomobject]@{ Check = 'Secure Boot';       Status = $(if ($pre.SecureBootOff) { 'OK' } else { 'ACTION' }); Detail = $(if ($pre.SecureBootOff) { 'OFF' } else { "UEFISecureBootEnabled=$($pre.UEFISecureBootEnabled) - disable in BIOS" }) }
         [pscustomobject]@{ Check = 'WU Driver Lock';    Status = $(if ($wuLock.IsDeckLocked) { 'LOCKED' } else { 'INFO' }); Detail = $(if ($wuLock.IsDeckLocked) { "Protected ($($wuLock.DeckLockedIds.Count) PCI IDs); run wu-unlock to disable" } else { 'Not locked - run wu-lock to block Windows Update downgrades' }) }
         [pscustomobject]@{ Check = 'WHQL Sidecars/OCL'; Status = $sidecarStatus; Detail = $sidecarDetail }
+        [pscustomobject]@{ Check = 'OpenCL / HIP 6';    Status = $computeAdv.Status; Detail = $computeAdv.Detail }
         [pscustomobject]@{ Check = 'OLED BT Advisory';  Status = $btAdv.Status; Detail = $btAdv.Detail }
         [pscustomobject]@{ Check = 'C: Free Space';     Status = $(if ($pre.FreeSpaceCBytes -ge 4GB) { 'OK' } else { 'FAIL' }); Detail = "$($pre.FreeSpaceCGB) GB free (min 4.0 GB)" }
         [pscustomobject]@{ Check = '7-Zip (7z.exe)';    Status = $(if ($sevenZip) { 'OK' } else { 'MISSING' }); Detail = $(if ($sevenZip) { $sevenZip } else { 'Pass -AutoBootstrap to build (uses winget)' }) }

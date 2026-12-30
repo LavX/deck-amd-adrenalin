@@ -47,6 +47,7 @@ $receipt = [ordered]@{
     PackageRoot = $PackageRoot
     Method = 'DiInstallDriverW(DIIRFLAG_INSTALL_AS_SET) then manual full cold shutdown'
     AutomaticRollbackArmed = $false
+    WuLockDisarmedForBoot = $false
     Preflight = [ordered]@{}
     Before = $null
     SidecarStaging = @()
@@ -165,16 +166,26 @@ try {
         return
     }
 
-    # Re-verify KMD and CAT now that the local cert is trusted in LocalMachine\Root
-    foreach ($signedItem in @(@{Label='KMD';Path=$kmdPath}, @{Label='CAT';Path=$catPath})) {
+    # Re-verify KMD, CAT, and patched amdocl.cat (if present) now that the local cert is trusted in LocalMachine\Root
+    $postTrustChecks = @(@{Label='KMD';Path=$kmdPath}, @{Label='CAT';Path=$catPath})
+    $amdoclPatched = ($manifest.PSObject.Properties.Name -contains 'AmdoclPatched' -and [bool]$manifest.AmdoclPatched)
+    if ($amdoclPatched) {
+        $oclCatPath = Join-Path $PackageRoot 'amdocl\amdocl.cat'
+        Assert-FileLeaf $oclCatPath 'Signed patched amdocl.cat'
+        $postTrustChecks += @{Label='AMDOCL CAT';Path=$oclCatPath}
+    }
+    foreach ($signedItem in $postTrustChecks) {
         $sig = Get-AuthenticodeSignature -FilePath $signedItem.Path
         if ([string]$sig.Status -ne 'Valid') {
             throw "$($signedItem.Label) failed post-trust Authenticode check: $($sig.Status)"
         }
     }
 
-    # 3-5. Pause Windows Update GPU lock (if armed), pre-stage 5 Microsoft-signed sidecars, and run DIIRFLAG_INSTALL_AS_SET
+    # 3-5. Disarm Windows Update GPU lock across the pending cold boot so PnP can activate
+    #      the new driver cleanly (re-arm only if staging fails; user re-arms via wu-lock post-boot).
     $wuToken = Suspend-WuDriverLock
+    $receipt.WuLockDisarmedForBoot = [bool]$wuToken.WasLocked
+    $stagedOk = $false
     try {
         foreach ($sc in $SidecarDirs) {
             $scDir = Join-Path $PackageRoot $sc
@@ -220,14 +231,10 @@ public static class DeckNewDevInstaller {
         if (-not $ok) {
             throw "DiInstallDriverW(DIIRFLAG_INSTALL_AS_SET) failed with Win32 error $win32Err."
         }
+        $stagedOk = $true
     } finally {
-        Resume-WuDriverLock -Token $wuToken
-    }
-
-    if ($LockWindowsUpdate) {
-        $wuLockScript = Join-Path $PSScriptRoot 'Set-WuDriverLock.ps1'
-        if (Test-Path -LiteralPath $wuLockScript -PathType Leaf) {
-            $null = & $wuLockScript -Action Lock -Sku $manifestSku
+        if (-not $stagedOk) {
+            Resume-WuDriverLock -Token $wuToken
         }
     }
 
@@ -245,7 +252,11 @@ public static class DeckNewDevInstaller {
     Write-Host "Receipt: $ReceiptPath" -ForegroundColor Cyan
     Write-Host 'IMPORTANT: Perform a FULL COLD SHUTDOWN (power completely off, then power on manually).' -ForegroundColor Yellow
     Write-Host '           Do NOT use warm Restart - AMD 25.10 KMDs require a cold power cycle.' -ForegroundColor Yellow
-    Write-Host '           After cold boot, run ".\Invoke-DeckAmd.ps1 bind-sidecars", ".\Invoke-DeckAmd.ps1 ui -DisablePowerSaverCap", and ".\Invoke-DeckAmd.ps1 verify".' -ForegroundColor Cyan
+    if ($receipt.WuLockDisarmedForBoot -or $LockWindowsUpdate) {
+        Write-Host '           NOTE: Windows Update GPU lock (DenyDeviceIDs) is left DISARMED across the cold boot so PnP can activate the new driver.' -ForegroundColor Yellow
+        Write-Host '           Re-arm it AFTER cold boot via: .\Invoke-DeckAmd.ps1 wu-lock' -ForegroundColor Yellow
+    }
+    Write-Host '           After cold boot, run ".\Invoke-DeckAmd.ps1 bind-sidecars", ".\Invoke-DeckAmd.ps1 wu-lock", and ".\Invoke-DeckAmd.ps1 verify".' -ForegroundColor Cyan
 
     if (-not $NoShutdownPrompt) {
         Write-Host ''

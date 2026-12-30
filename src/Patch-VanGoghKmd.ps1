@@ -6,12 +6,12 @@
 .DESCRIPTION
     Zero external dependencies (no Python, no pip, no third-party DLLs).
     Supports two Steam Deck SKUs:
-      - Oled (default) : 14 patches (AMDGCF bypass + VCE SWIP-12 skip + 11 verified
-                         0x163F -> 0x1435 Van Gogh substitutions + Patch #14 AMD Video Super
-                         Resolution unlock; 13 patches when -DisableVsrUnlock is set).
-      - Lcd            : 3 patches (AMDGCF bypass + VCE SWIP-12 skip + Patch #14 AMD Video Super
-                         Resolution unlock; 2 patches when -DisableVsrUnlock is set), preserving
-                         all native DEV_163F sites untouched.
+      - Oled (default) : 13 patches (AMDGCF bypass + VCE SWIP-12 skip + 11 verified
+                         0x163F -> 0x1435 Van Gogh substitutions; 14 patches when
+                         -EnableExperimentalVsrKmd is set).
+      - Lcd            : 2 patches (AMDGCF bypass + VCE SWIP-12 skip; 3 patches when
+                         -EnableExperimentalVsrKmd is set), preserving all native
+                         DEV_163F sites untouched.
 
     Supports two discovery modes:
       - Recipe  : Fail-closed exact patching against a pinned JSON recipe (e.g. recipes\26.12.1.json),
@@ -54,7 +54,7 @@ param(
     [ValidateSet('Oled', 'Lcd')]
     [string]$Sku = 'Oled',
 
-    [switch]$DisableVsrUnlock,
+    [switch]$EnableExperimentalVsrKmd,
 
     [switch]$DryRun
 )
@@ -908,7 +908,7 @@ namespace DeckAmdAdrenalinV2
                 if (vsrHits.Count != 1)
                 {
                     throw new InvalidOperationException(string.Format(
-                        "VSR unlock pattern mismatch: expected exactly 1 VideoUpscale APU allowlist match in .text, found {0}. Re-run with -DisableVsrUnlock if targeting a build without this gate.",
+                        "VSR unlock pattern mismatch: expected exactly 1 VideoUpscale APU allowlist match in .text, found {0}. Omit -EnableExperimentalVsrKmd if targeting a build without this gate.",
                         vsrHits.Count));
                 }
                 int vsrPatchOff = vsrHits[0] + 10;
@@ -927,7 +927,7 @@ namespace DeckAmdAdrenalinV2
                     Va = vsrVa,
                     Before = vsrBefore,
                     After = ParseHex("90 90 90 90 90 90"),
-                    Purpose = "NOP the APU allowlist reject jump (ja rel32) in KMD_VideoUpscaleSupport factory so Van Gogh RDNA 2 instantiates VideoUpscale (VSR)."
+                    Purpose = "Experimental opt-in: NOP the APU allowlist reject jump (ja rel32) in KMD_VideoUpscaleSupport factory so Van Gogh RDNA 2 instantiates KMD VIDEOUPSCALE object 0xBEBE00E9 (amdxx64.dll UMD still independently masks ADL2_MMD_Features_Caps bit 0 off on Van Gogh)."
                 });
             }
 
@@ -1106,7 +1106,7 @@ if (-not $ReceiptPath) {
 }
 $resolvedReceipt = [IO.Path]::GetFullPath($ReceiptPath)
 
-$vsrEnabled = (-not $DisableVsrUnlock.IsPresent)
+$vsrEnabled = $EnableExperimentalVsrKmd.IsPresent
 $sourceBytes = [IO.File]::ReadAllBytes($resolvedSource)
 $sourceSha = [DeckAmdAdrenalinV2.KmdPatcher]::ComputeSha256($sourceBytes)
 
@@ -1185,13 +1185,16 @@ if ($useRecipe) {
         $skipList.ToArray()
     )
 
-    $variantKey = ('{0}_{1}' -f $Sku.ToLowerInvariant(), $(if ($vsrEnabled) { 'vsr' } else { 'no_vsr' }))
+    $variantKey = ('{0}_{1}' -f $Sku.ToLowerInvariant(), $(if ($vsrEnabled) { 'vsr_exp' } else { 'default' }))
+    $legacyVariantKey = ('{0}_{1}' -f $Sku.ToLowerInvariant(), $(if ($vsrEnabled) { 'vsr' } else { 'no_vsr' }))
     $expectedSha = $null
     if ($recipe.kmd.PSObject.Properties.Name -contains 'variants' -and $null -ne $recipe.kmd.variants) {
         if ($recipe.kmd.variants.PSObject.Properties.Name -contains $variantKey) {
             $expectedSha = [string]$recipe.kmd.variants.$variantKey.sha256
+        } elseif ($recipe.kmd.variants.PSObject.Properties.Name -contains $legacyVariantKey) {
+            $expectedSha = [string]$recipe.kmd.variants.$legacyVariantKey.sha256
         }
-    } elseif ($Sku -eq 'Oled' -and $recipe.kmd.PSObject.Properties.Name -contains 'expected_unsigned_sha256') {
+    } elseif ($Sku -eq 'Oled' -and -not $vsrEnabled -and $recipe.kmd.PSObject.Properties.Name -contains 'expected_unsigned_sha256') {
         $expectedSha = [string]$recipe.kmd.expected_unsigned_sha256
     }
     if ($expectedSha -and -not [string]::Equals($result.OutputSha256, $expectedSha, [StringComparison]::OrdinalIgnoreCase)) {
